@@ -435,9 +435,23 @@ with st.sidebar:
     if st.session_state.get("learning_preference_error"):
         st.warning(st.session_state.learning_preference_error)
 
+LEARNING_MODE_DESCRIPTIONS = {
+    "short": "רעיון אחד בכל תשובה, עם דוגמה קצרה לפי הצורך.",
+    "step_by_step": (
+        "העוזר מציג שלב אחד ועוצר לתגובה. "
+        "אפשר לענות ולקבל משוב, או לבקש להמשיך."
+    ),
+    "practice": "העוזר שואל שאלה אחת בכל פעם, ממתין לתגובה ומגיב במשוב או ברמז.",
+}
+
 with st.container(key="learning_mode_status"):
     mode_label = LEARNING_MODE_LABELS[learning_mode]
-    st.info(f"**מצב הלמידה שלך: {mode_label}.** אפשר לשנות אותו בכל שלב בסרגל הימני.")
+    status_text = f"**מצב הלמידה שלך: {mode_label}.**"
+    description = LEARNING_MODE_DESCRIPTIONS.get(learning_mode)
+    if description:
+        status_text += f"\n\n{description}"
+    status_text += "\n\nאפשר לשנות אותו בכל שלב בסרגל הימני."
+    st.info(status_text)
 
 if not st.secrets.get("GEMINI_API_KEY"):
     st.error("GEMINI_API_KEY אינו מוגדר ב-Secrets.")
