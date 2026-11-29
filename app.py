@@ -5,7 +5,6 @@ Put source materials in ./course_files.
 """
 
 from datetime import datetime, timedelta, timezone
-import base64
 from pathlib import Path
 import hashlib
 import json
@@ -15,8 +14,12 @@ import os
 import shutil
 import tempfile
 import time
+import uuid
+from urllib.parse import quote
 
-import requests
+import chat_store
+from lecturer_instructions import load_lecturer_instructions_record
+
 import plotly.graph_objects as go
 import pymupdf
 from pydantic import BaseModel, Field
@@ -30,8 +33,6 @@ MODEL = "gemini-3.8-flash"
 CACHE_TTL = "7200s"  # Two hours on Google's servers
 APP_DIR = Path(__file__).resolve().parent
 COURSE_DIR = APP_DIR / "course_files"
-INSTRUCTIONS_FILE = APP_DIR / "lecturer_instructions.txt"
-GITHUB_INSTRUCTIONS_PATH = "lecturer_instructions.txt"
 SUPPORTED_EXTS = {".pdf", ".txt", ".png", ".jpg", ".jpeg", ".pptx"}
 MIME_TYPES = {
     ".pdf": "application/pdf",
@@ -57,6 +58,17 @@ st.markdown(
         direction: rtl !important;
         text-align: right !important;
     }
+    /* Keep the table's first column on the right and align every cell. */
+    .stChatMessage [data-testid="stMarkdownContainer"] table {
+        direction: rtl !important;
+        margin-inline-start: 0;
+        margin-inline-end: auto;
+    }
+    .stChatMessage [data-testid="stMarkdownContainer"] table :is(th, td),
+    .st-key-learning_mode_status {
+        direction: rtl !important;
+        text-align: right !important;
+    }
     /* Move list markers and indentation to the right, including sublists. */
     .stChatMessage [data-testid="stMarkdownContainer"] :is(ul, ol) {
         padding-left: 0 !important;
@@ -64,9 +76,77 @@ st.markdown(
         margin-left: 0 !important;
         list-style-position: outside;
     }
+    .stChatMessage [data-testid="stCaptionContainer"],
+    .stChatMessage [data-testid="stCaptionContainer"] p,
+    [data-testid="stPopoverBody"] [data-testid="stCaptionContainer"],
+    [data-testid="stPopoverBody"] [data-testid="stCaptionContainer"] p,
+    [data-testid="stPopoverBody"] pre,
+    [data-testid="stPopoverBody"] code {
+        direction: rtl !important;
+        text-align: right !important;
+    }
     .stChatInput textarea {
         direction: rtl !important;
         text-align: right !important;
+    }
+    .st-key-focused_actions {
+        direction: rtl;
+        text-align: right;
+    }
+    .st-key-login_screen {
+        direction: rtl;
+    }
+    .st-key-login_screen [data-testid="stMarkdownContainer"],
+    .st-key-login_screen [data-testid="stCaptionContainer"] {
+        direction: rtl;
+        text-align: right;
+    }
+    [data-testid="stSidebar"] {
+        order: 1;
+        direction: rtl;
+        text-align: right;
+        left: auto;
+        right: 0;
+    }
+    [data-testid="stSidebar"][data-collapsed="true"] {
+        width: 0 !important;
+        min-width: 0 !important;
+        margin: 0 !important;
+        visibility: hidden;
+    }
+    [data-testid="stSidebar"] :is(p, h1, h2, h3, label, input, textarea) {
+        direction: rtl;
+        text-align: right;
+    }
+    [data-testid="stSidebarUserContent"] {
+        padding-bottom: 1rem;
+    }
+    [data-testid="stSidebarUserContent"] [data-testid="stVerticalBlock"] {
+        gap: 0.75rem;
+    }
+    [data-testid="stSidebarUserContent"] p {
+        line-height: 1.45;
+    }
+    [data-testid="stSidebarUserContent"] hr {
+        margin-block: 0.5rem;
+    }
+    [data-testid="stSidebarUserContent"] [data-testid="stAlertContainer"] {
+        padding: 0.5rem 0.75rem;
+    }
+    [data-testid="stSidebar"] [data-baseweb="select"],
+    [data-testid="stSidebar"] button {
+        direction: rtl;
+        text-align: right;
+    }
+    [data-testid="stSidebar"][data-collapsed="false"] [data-testid="stSidebarCollapseButton"] {
+        visibility: visible;
+    }
+    [data-testid="stSidebarResizeHandle"] {
+        display: none;
+    }
+    [data-testid="stSidebarCollapsedControl"] {
+        left: auto;
+        right: 0;
     }
     </style>
     """,
@@ -78,6 +158,286 @@ st.markdown(
     'שיבוט מחקר - המורה הפרטי שלך</h1>',
     unsafe_allow_html=True,
 )
+
+# ---------------------------------------------------------
+# Optional Google sign-in and persistent history / guest mode
+# ---------------------------------------------------------
+
+def is_google_logged_in():
+    # In Streamlit, st.user.is_logged_in doesn't exist without [auth] secrets.
+    try:
+        return bool(st.user.is_logged_in)
+    except (AttributeError, KeyError, RuntimeError):
+        return False
+
+
+def auth_configured():
+    try:
+        return bool(st.secrets.get("auth"))
+    except Exception:
+        return False
+
+
+logged_in = is_google_logged_in()
+if not logged_in and not st.session_state.get("guest_accepted", False):
+    with st.container(key="login_screen"):
+        st.markdown("### כניסה לעוזר הלמידה")
+        st.info(
+            "התחברות עם Google מאפשרת לשמור את השיחות ולחזור אליהן גם לאחר "
+            "סגירת הדפדפן או ממכשיר אחר. **ללא התחברות, השיחות לא יהיו זמינות "
+            "לך בכניסה הבאה.**"
+        )
+        st.caption(
+            "לצורך שיפור ההוראה, תוכן השיחות נשמר במאגר שהמרצה יכול לעיין בו, "
+            "גם בשימוש כאורח (ללא שם משתמש). אין לכתוב פרטים אישיים רגישים "
+            "בשאלות. שמות המשתמשים לא מועברים ולא מוצגים למרצה, כך שתוכן השיחות נשאר אנונימי."
+        )
+        a, b = st.columns(2)
+        with a:
+            if auth_configured():
+                if st.button("התחבר באמצעות Google", use_container_width=True, type="primary"):
+                    st.login()
+            else:
+                st.caption("כניסה באמצעות Google תהיה זמינה לאחר הגדרת OAuth ב-Secrets.")
+        with b:
+            if st.button("המשך כאורח — ללא שחזור שיחות", use_container_width=True):
+                st.session_state.guest_accepted = True
+                st.rerun()
+    st.stop()
+
+if logged_in:
+    st.sidebar.success("מחובר עם Google — השיחות נשמרות וניתן לשחזר אותן")
+    st.sidebar.caption(str(st.user.get("email", "")))
+    if st.sidebar.button("התנתק מחשבון Google"):
+        st.logout()
+else:
+    st.sidebar.warning("מצב אורח: לא תוכל לחזור לשיחות בכניסה הבאה.")
+    st.sidebar.caption("השיחות נשמרות ללא שם במאגר המרצה, אם Firestore הוגדר.")
+    if auth_configured() and st.sidebar.button("התחבר עם Google לשמירת שיחות עתידיות"):
+        st.login()
+
+@st.cache_resource(show_spinner=False)
+def get_chat_db():
+    secret_json = st.secrets.get("FIREBASE_SERVICE_ACCOUNT_JSON", "")
+    if not secret_json:
+        return None
+    return chat_store.firestore_client(secret_json)
+
+try:
+    chat_db = get_chat_db()
+except Exception:
+    chat_db = None
+
+if chat_db is None:
+    st.warning(
+        "אחסון השיחות ב-Firestore עדיין לא פעיל. אפשר לתרגל, אבל "
+        "**השיחות אינן נשמרות לצמיתות כרגע**."
+    )
+
+if logged_in:
+    sub = str(st.user.get("sub", ""))
+    issuer = str(st.user.get("iss", ""))
+    pepper = st.secrets.get("USER_ID_PEPPER", "")
+    if not sub or not issuer or not pepper:
+        st.error("שמירת שיחות Google מחייבת USER_ID_PEPPER ומזהה משתמש מאומת.")
+        st.stop()
+    owner_key = chat_store.account_key(issuer, sub, pepper)
+    auth_mode = "google"
+else:
+    if "guest_owner" not in st.session_state:
+        st.session_state.guest_owner = chat_store.fresh_guest_owner()
+    owner_key = st.session_state.guest_owner
+    auth_mode = "guest"
+
+# Isolation between Google accounts and guests sharing the same browser session.
+if st.session_state.get("identity_key") != owner_key:
+    st.session_state.identity_key = owner_key
+    st.session_state.messages = []
+    st.session_state.active_thread_id = None
+    st.session_state.active_thread_initialized = False
+    st.session_state.thread_saved = False
+    st.session_state.pending_messages = []
+    st.session_state.upload_counter = 0
+    st.session_state.pop("learning_mode", None)
+    st.session_state.pop("learning_preference_error", None)
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def cached_user_threads(user_key):
+    return chat_store.list_user_threads(chat_db, user_key, limit=80)
+
+
+def reset_current_chat():
+    st.session_state.messages = []
+    st.session_state.active_thread_id = None
+    st.session_state.active_thread_initialized = True
+    st.session_state.thread_saved = False
+    st.session_state.pending_messages = []
+    st.session_state.student_file_cache = {}
+    st.session_state.upload_counter += 1
+    if "history_picker" in st.session_state:
+        st.session_state.history_picker = "__new__"
+
+
+def load_existing_chat(thread_id):
+    if chat_db is None:
+        raise RuntimeError("מסד הנתונים אינו זמין")
+    meta, messages = chat_store.read_thread(chat_db, thread_id, owner_key)
+    if meta.get("auth_mode") != "google" or not logged_in:
+        raise PermissionError("אפשר לטעון רק שיחות של חשבון Google מחובר")
+    st.session_state.active_thread_id = thread_id
+    st.session_state.messages = messages
+    st.session_state.thread_saved = True
+    st.session_state.pending_messages = []
+    st.session_state.active_thread_initialized = True
+    st.session_state.student_file_cache = {}
+    st.session_state.upload_counter += 1
+
+
+def persist_pending_messages():
+    """Retry failures within the SAME Streamlit session; do not silently lose messages."""
+    if chat_db is None or not st.session_state.pending_messages:
+        return
+    if st.session_state.active_thread_id is None:
+        st.session_state.active_thread_id = chat_store.fresh_thread_id()
+    remaining = list(st.session_state.pending_messages)
+    for message in remaining:
+        try:
+            was_new_thread = not st.session_state.thread_saved
+            chat_store.append_message(
+                chat_db,
+                thread_id=st.session_state.active_thread_id,
+                owner_key=owner_key,
+                auth_mode=auth_mode,
+                message=message,
+                new_thread=not st.session_state.thread_saved,
+                first_title=next(
+                    (m["content"] for m in st.session_state.messages if m["role"] == "user"),
+                    "שיחה חדשה",
+                ),
+            )
+            st.session_state.thread_saved = True
+            st.session_state.pending_messages.pop(0)
+            if was_new_thread and logged_in:
+                cached_user_threads.clear(owner_key)
+        except Exception:
+            # Don't display internal service-account/credential information.
+            return
+
+
+def queue_for_storage(message):
+    if chat_db is None:
+        return
+    st.session_state.pending_messages.append(message)
+    persist_pending_messages()
+
+
+if logged_in and chat_db is not None:
+    try:
+        user_threads = cached_user_threads(owner_key)
+        if not st.session_state.active_thread_initialized:
+            if user_threads:
+                load_existing_chat(user_threads[0]["id"])
+            else:
+                st.session_state.active_thread_initialized = True
+    except Exception:
+        user_threads = []
+        st.warning("לא ניתן כרגע לטעון את השיחות הקודמות. נסה לרענן את הדף.")
+
+    st.sidebar.markdown("---")
+    st.sidebar.subheader("השיחות שלי")
+    st.sidebar.button("+ שיחה חדשה", on_click=reset_current_chat, use_container_width=True)
+    options = ["__new__"] + [row["id"] for row in user_threads]
+    labels = {row["id"]: row.get("title", "שיחה") for row in user_threads}
+    options_selected = st.session_state.get("active_thread_id") or "__new__"
+    if options_selected not in options:
+        options_selected = "__new__"
+    if "history_picker" not in st.session_state:
+        st.session_state.history_picker = options_selected
+    picked = st.sidebar.selectbox(
+        "פתח שיחה קודמת", options,
+        format_func=lambda value: "בחר שיחה..." if value == "__new__" else labels.get(value, "שיחה"),
+        key="history_picker",
+    )
+    if picked != "__new__" and picked != st.session_state.active_thread_id:
+        try:
+            load_existing_chat(picked)
+            st.rerun()
+        except Exception:
+            st.sidebar.error("לא ניתן לטעון את השיחה שנבחרה.")
+    if not st.session_state.active_thread_initialized:
+        st.session_state.active_thread_initialized = True
+else:
+    st.session_state.active_thread_initialized = True
+    if not logged_in:
+        st.sidebar.button("+ שיחה חדשה (אורח)", on_click=reset_current_chat, use_container_width=True)
+
+# If a write previously failed, retry it before the next message.
+persist_pending_messages()
+if st.session_state.pending_messages:
+    st.warning("חלק מההודעות בשיחה הנוכחית טרם נשמרו עקב שגיאת תקשורת. "
+               "השאר את הדף פתוח ושלח הודעה נוספת כדי לנסות שוב.")
+
+LEARNING_MODE_LABELS = {
+    "regular": "למידה רגילה",
+    "short": "הסברים קצרים",
+    "step_by_step": "לימוד צעד אחר צעד",
+    "practice": "למידה באמצעות תרגול",
+}
+
+
+def _learning_preference_ref(db, owner_key):
+    if not owner_key.startswith("google_"):
+        raise PermissionError("שמירת העדפה זמינה לחשבון Google מחובר בלבד.")
+    return db.collection("shibut_learning_preferences_v1").document(owner_key)
+
+
+def read_learning_preference(db, owner_key):
+    doc = _learning_preference_ref(db, owner_key).get()
+    mode = (doc.to_dict() or {}).get("learning_mode")
+    return mode if mode in LEARNING_MODE_LABELS else "regular"
+
+
+def save_learning_preference(db, owner_key, mode):
+    if mode not in LEARNING_MODE_LABELS:
+        raise ValueError("invalid learning mode")
+    _learning_preference_ref(db, owner_key).set({"learning_mode": mode}, merge=True)
+
+
+def save_selected_learning_mode():
+    if logged_in and chat_db is not None:
+        try:
+            save_learning_preference(chat_db, owner_key, st.session_state.learning_mode)
+        except Exception:
+            st.session_state.learning_preference_error = "לא ניתן לשמור את ההעדפה בחשבון כרגע."
+        else:
+            st.session_state.pop("learning_preference_error", None)
+
+
+if "learning_mode" not in st.session_state:
+    st.session_state.learning_mode = "regular"
+    if logged_in and chat_db is not None:
+        try:
+            st.session_state.learning_mode = read_learning_preference(chat_db, owner_key)
+        except Exception:
+            st.session_state.learning_preference_error = "לא ניתן לטעון את ההעדפה מהחשבון כרגע."
+
+with st.sidebar:
+    st.markdown("---")
+    st.subheader("מצב למידה")
+    learning_mode = st.selectbox(
+        "איך תרצה ללמוד?",
+        options=tuple(LEARNING_MODE_LABELS),
+        format_func=LEARNING_MODE_LABELS.__getitem__,
+        key="learning_mode",
+        on_change=save_selected_learning_mode,
+    )
+    if st.session_state.get("learning_preference_error"):
+        st.warning(st.session_state.learning_preference_error)
+
+with st.container(key="learning_mode_status"):
+    mode_label = LEARNING_MODE_LABELS[learning_mode]
+    st.info(f"**מצב הלמידה שלך: {mode_label}.** אפשר לשנות אותו בכל שלב בסרגל הימני.")
 
 if not st.secrets.get("GEMINI_API_KEY"):
     st.error("GEMINI_API_KEY אינו מוגדר ב-Secrets.")
@@ -92,167 +452,20 @@ def make_client():
     )
 
 
-def github_settings():
-    """Separate PRIVATE repository avoids redeploying the student app on every edit."""
-    repo = st.secrets.get("GITHUB_DATA_REPO", "").strip()
-    token = st.secrets.get("GITHUB_DATA_TOKEN", "").strip()
-    branch = st.secrets.get("GITHUB_DATA_BRANCH", "main").strip()
-    if not repo or not token:
-        return None
-    if len(repo.split("/")) != 2 or not all(repo.split("/")):
-        raise RuntimeError("GITHUB_DATA_REPO חייב להיות בפורמט owner/repository")
-    return repo, token, branch
-
-
-def github_headers(token):
-    return {
-        "Authorization": f"Bearer {token}",
-        "Accept": "application/vnd.github+json",
-        "X-GitHub-Api-Version": "2022-11-28",
-    }
-
-
-def fetch_github_instructions(settings):
-    """Return (file text, GitHub blob SHA), or (None, None) when file does not exist."""
-    repo, token, branch = settings
-    url = f"https://api.github.com/repos/{repo}/contents/{GITHUB_INSTRUCTIONS_PATH}"
-    response = requests.get(
-        url, headers=github_headers(token), params={"ref": branch}, timeout=15
-    )
-    if response.status_code == 404:
-        # GitHub returns 404 for an inaccessible repository too: don't silently
-        # treat missing/incorrect credentials as a new instructions file.
-        check = requests.get(
-            f"https://api.github.com/repos/{repo}",
-            headers=github_headers(token), timeout=15,
-        )
-        check.raise_for_status()
-        if check.json().get("default_branch") != branch:
-            branch_check = requests.get(
-                f"https://api.github.com/repos/{repo}/branches/{branch}",
-                headers=github_headers(token), timeout=15,
-            )
-            branch_check.raise_for_status()
-        return None, None
-    response.raise_for_status()
-    data = response.json()
-    if data.get("type") != "file" or data.get("encoding") != "base64":
-        raise RuntimeError("תשובת GitHub לא מכילה קובץ טקסט תקין")
-    decoded = base64.b64decode(data["content"]).decode("utf-8")
-    return decoded, data["sha"]
-
-
-def legacy_instructions():
-    # Used only during migration, before the new GitHub data file is created.
-    if INSTRUCTIONS_FILE.exists():
-        return INSTRUCTIONS_FILE.read_text(encoding="utf-8")
-    return st.secrets.get("LECTURER_INSTRUCTIONS", "")
-
-
-@st.cache_data(ttl=60, show_spinner=False)
-def load_lecturer_instructions_record():
-    settings = github_settings()
-    if settings is None:
-        return legacy_instructions(), None
-    text, sha = fetch_github_instructions(settings)
-    if text is None:
-        return legacy_instructions(), None
-    return text, sha
-
-
-def save_lecturer_instructions(text, expected_sha):
-    settings = github_settings()
-    if settings is None:
-        raise RuntimeError(
-            "שמירה קבועה אינה מוגדרת. יש להוסיף GITHUB_DATA_REPO "
-            "ו-GITHUB_DATA_TOKEN ל-Secrets של Streamlit."
-        )
-    repo, token, branch = settings
-    current_text, current_sha = fetch_github_instructions(settings)
-    if current_sha != expected_sha:
-        raise RuntimeError(
-            "ההנחיות שונו ב-GitHub מאז שטענת את העמוד. "
-            "רענן את העמוד, בדוק את השינויים ונסה שוב."
-        )
-    if current_text == text:
-        return
-    payload = {
-        "message": "Update lecturer instructions from Streamlit",
-        "content": base64.b64encode(text.encode("utf-8")).decode("ascii"),
-        "branch": branch,
-    }
-    if current_sha is not None:
-        payload["sha"] = current_sha
-    response = requests.put(
-        f"https://api.github.com/repos/{repo}/contents/{GITHUB_INSTRUCTIONS_PATH}",
-        headers=github_headers(token), json=payload, timeout=20,
-    )
-    if response.status_code in (409, 422):
-        raise RuntimeError(
-            "GitHub דחה את השמירה. ייתכן שהקובץ השתנה במקביל; "
-            "רענן את הדף ונסה שוב."
-        )
-    response.raise_for_status()
-    # Share changes across all Streamlit sessions, then create a fresh Gemini
-    # cache fingerprint automatically from the updated system instruction.
-    load_lecturer_instructions_record.clear()
-
-
 st.sidebar.markdown("---")
-st.sidebar.title("📁 קבצים להעלאה")
+st.sidebar.subheader("📁 קבצים להעלאה")
 exam_files = st.sidebar.file_uploader(
     "העלה מבחן, תרגיל, שאלה או כל קובץ אחר",
     type=["pdf", "png", "jpg", "jpeg", "txt"],
     accept_multiple_files=True,
+    key=f"student_upload_{st.session_state.upload_counter}",
 )
 
-st.sidebar.markdown("---")
-st.sidebar.title("🛠️ אזור מרצה")
-lecturer_authenticated = False
 try:
-    custom_lecturer_instruction, lecturer_instructions_sha = load_lecturer_instructions_record()
-except Exception as exc:
-    st.error(
-        "לא ניתן לטעון את הנחיות המרצה מ-GitHub. "
-        "האפליקציה נעצרה כדי שלא תענה בלי ההנחיות: "
-        f"{type(exc).__name__}: {exc}"
-    )
+    custom_lecturer_instruction, _ = load_lecturer_instructions_record()
+except Exception:
+    st.error("לא ניתן לטעון כרגע את הנחיות המרצה מ-GitHub. נסה שוב בעוד רגע.")
     st.stop()
-
-if st.sidebar.checkbox("הפעל מצב מרצה"):
-    entered_password = st.sidebar.text_input("הכנס סיסמת מרצה:", type="password")
-    expected_password = st.secrets.get("LECTURER_PASSWORD", "")
-    if entered_password and expected_password and entered_password == expected_password:
-        lecturer_authenticated = True
-        st.sidebar.success("הזדהות הצליחה")
-        st.sidebar.markdown("---")
-        st.sidebar.subheader("⚙️ ניהול הנחיות גלובליות")
-        new_instruction = st.sidebar.text_area(
-            "הנחיות נוספות לכל הסטודנטים:",
-            value=custom_lecturer_instruction,
-            height=150,
-        )
-        if st.sidebar.button("💾 שמור הנחיות"):
-            try:
-                save_lecturer_instructions(new_instruction, lecturer_instructions_sha)
-            except Exception as exc:
-                st.sidebar.error(f"השמירה לא הצליחה: {type(exc).__name__}: {exc}")
-            else:
-                st.sidebar.success("ההנחיות נשמרו ב-GitHub ועודכנו לכל המשתמשים.")
-                st.rerun()
-        if github_settings() is None:
-            st.sidebar.warning(
-                "אחסון GitHub טרם הוגדר. ההנחיות עדיין נטענות מהמקור הישן, "
-                "ולא ניתן לשמור אותן לצמיתות עד להגדרת Secrets."
-            )
-        else:
-            st.sidebar.caption(
-                "ההנחיות נקראות ממאגר GitHub פרטי. "
-                "שינוי שנשמר יתעדכן עבור שאר המשתמשים ברענון הבא "
-                "(לכל היותר כ-60 שניות)."
-            )
-    elif entered_password:
-        st.sidebar.error("סיסמה שגויה")
 
 base_system_instruction = """
 תפקיד ומטרה:
@@ -492,8 +705,17 @@ def make_history_contents(messages):
         text_content = message["content"]
         if message.get("graphic"):
             text_content += graphic_history_note(message["graphic"])
-        parts = [types.Part.from_text(text=text_content)]
+        available_files = []
         for f in message.get("files", []):
+            if f.get("uri"):
+                available_files.append(f)
+            elif f.get("name"):
+                text_content += (
+                    f"\n[הקובץ {f['name']} צורף בשיחה קודמת, אך תוכנו אינו זמין "
+                    "כעת. אל תסיק ממנו מידע; בקש להעלות אותו מחדש אם נחוץ.]"
+                )
+        parts = [types.Part.from_text(text=text_content)]
+        for f in available_files:
             parts.append(types.Part.from_uri(file_uri=f["uri"], mime_type=f["mime_type"]))
         result.append(types.Content(
             role="user" if message["role"] == "user" else "model",
@@ -850,13 +1072,12 @@ try:
     manifest = get_manifest()
     course_resources = get_course_resources(manifest)
     fingerprint = course_fingerprint(manifest, system_instruction)
-    course_cache_name, cache_creation_error = get_or_create_course_cache(
+    course_cache_name, _ = get_or_create_course_cache(
         fingerprint, system_instruction, course_resources
     )
     materials_error = None
 except Exception as exc:
     course_cache_name = None
-    cache_creation_error = None
     materials_error = f"{type(exc).__name__}: {exc}"
     course_resources = []
 
@@ -865,27 +1086,6 @@ try:
 except Exception:
     slide_catalog = {}
 
-if "messages" not in st.session_state:
-    st.session_state.messages = []
-
-if lecturer_authenticated:
-    st.markdown("---")
-    st.subheader("📊 לוח בקרה וניהול למרצה")
-    if course_cache_name:
-        st.success(f"זוהה Context Cache עבור {MODEL}. מזהה: {course_cache_name}")
-    elif materials_error:
-        st.error(f"חומרי הקורס אינם זמינים: {materials_error}")
-    else:
-        st.warning("Explicit Caching לא הצליח; משתמשים בקובצי הקורס ישירות (Implicit Caching אפשרי).")
-        if cache_creation_error:
-            st.error(f"שגיאת יצירת קאש: {cache_creation_error}")
-    st.caption(
-        "מצגות PPTX נקראות כטקסט. כאשר מצורף PDF בשם זהה, אפשר גם להציג "
-        "שקופיות מקוריות עם הגרפיקה שלהן. גרפים חדשים נוצרים באמצעות Plotly."
-    )
-    with st.expander("🔍 הצג את הנחיות המערכת המלאות"):
-        st.code(system_instruction, language="text")
-    st.markdown("---")
 
 def generate_response(client, messages, cache_name):
     history = make_history_contents(messages)
@@ -918,8 +1118,76 @@ def generate_response_with_retry(client, messages, cache_name):
         raise
 
 
+# Text sharing: recipient receives only the chosen answer, not the whole conversation.
+def reply_share_actions(answer, question=""):
+    if not answer:
+        return
+
+    if question:
+        heading = "שאלה ותשובה מתוך שיבוט מחקר:"
+        text = f"שאלה:\n{question}\n\nתשובה:\n{answer}"
+        copy_label = "העתק שאלה ותשובה"
+    else:
+        heading = "תשובה מתוך שיבוט מחקר:"
+        text = answer
+        copy_label = "העתק תשובה"
+
+    share_url = "https://wa.me/?text=" + quote(f"{heading}\n\n{text}")
+    share, copy = st.columns(2)
+    with share:
+        if len(share_url) <= 20_000:  # App limit for the encoded share URL.
+            st.link_button("שתף ב-WhatsApp", share_url, use_container_width=True)
+        else:
+            st.caption("קישור השיתוף ארוך מדי. אפשר להעתיק את הטקסט ולהדביק אותו בוואטסאפ.")
+    with copy:
+        with st.popover(copy_label, use_container_width=True):
+            st.caption("לחץ על סמל ההעתקה כדי להעתיק את הטקסט במלואו.")
+            st.code(text, language=None, wrap_lines=True)
+
+
+FOCUSED_LEARNING_GUIDANCE = {
+    "short": (
+        "הצג הסבר קצר על רעיון אחד, עם דוגמה קצרה אם היא מועילה. "
+        "אל תדרוש תשובה לשאלת הבנה. ערוך בדיקה כשמבקשים אותה או בסיום נושא, לפי בחירת הלומד."
+    ),
+    "step_by_step": (
+        "חלק נושא או תרגיל מורכב לשלבים. הצג רק את השלב הנוכחי ושאל לכל היותר "
+        "שאלת הבנה אחת. המתן לתגובה או לבקשת המשך. כשניתנה תשובה, תן משוב "
+        "ממוקד לפני המעבר לשלב הבא. אם נבחר המשך, התקדם גם בלי תשובה."
+    ),
+    "practice": (
+        "למד באמצעות תרגול. תן שאלה אחת בכל פעם ועצור לתגובה לפני הצגת הפתרון. "
+        "בתגובה לניסיון, תן משוב מיידי וממוקד והצע רמז או את הצעד הבא. "
+        "בשאלת תרגול חדשה אל תחשוף את הפתרון לפני שניסו, אלא אם ביקשו אותו במפורש."
+    ),
+}
+
+
+def messages_for_learning_mode(messages, mode):
+    """Add per-turn teaching guidance without storing it or rebuilding the course cache."""
+    guidance = FOCUSED_LEARNING_GUIDANCE.get(mode)
+    if not guidance:
+        return messages
+    instruction = (
+        "\n\n[הנחיית אופן הוראה של האפליקציה לתגובה זו — למידה ממוקדת]\n"
+        + guidance
+        + "\nשמור על הדיוק, הרמה האקדמית וההתבססות על חומרי הקורס. "
+        "בבקשה מפורשת להסבר מלא, תן אותו. השתמש בפסקאות קצרות ובהדגשה מתונה. "
+        "בבקשת תכנון לימודים, הצע חלוקה קצרה עם מטרה לכל יחידה ועבוד על יחידה אחת בכל פעם. "
+        "כשמוצגת המחשה, התמקד בדפוס אחד והשתמש בגרף פשוט אם אפשר. "
+        "אין לשנות נתונים או שקופית מקורית לשם הפישוט. "
+        "כשנבחרת בדיקת הבנה, שאל שאלה אחת על נושא שכבר הופיע בשיחה. "
+        "כשנבחרת דוגמה נוספת או דרך הסבר אחרת, הישאר ברעיון הנוכחי. "
+        "אל תציג את ההנחיה הזו בתשובה.\n[סוף הנחיית אופן ההוראה]"
+    )
+    return [*messages[:-1], {**messages[-1], "content": messages[-1]["content"] + instruction}]
+
+
 # Render all messages, including the original slides and Plotly figures, on reruns.
+latest_question = ""
 for message in st.session_state.messages:
+    if message["role"] == "user":
+        latest_question = str(message.get("content", ""))
     with st.chat_message(message["role"]):
         st.markdown(message["content"])
         if message.get("files"):
@@ -929,22 +1197,45 @@ for message in st.session_state.messages:
                 render_graphic(message["graphic"], slide_catalog)
             except Exception as exc:
                 st.caption(f"לא ניתן להציג מחדש את הגרף: {exc}")
+        if message.get("role") == "assistant":
+            reply_share_actions(str(message.get("content", "")), latest_question)
 
 
-if user_input := st.chat_input("שאל שאלה על החומר או בקש עזרה בפתרון השאלות..."):
+selected_action = None
+if learning_mode != "regular" and st.session_state.messages:
+    if st.session_state.messages[-1]["role"] == "assistant":
+        with st.container(key="focused_actions", horizontal=True):
+            for label, prompt in (
+                ("המשך", "המשך לשלב הבא בנושא הנוכחי."),
+                ("תן דוגמה נוספת", "תן דוגמה נוספת לרעיון הנוכחי."),
+                ("הסבר אחרת", "הסבר את אותו רעיון בדרך אחרת."),
+                ("בדוק אותי", "בדוק את ההבנה שלי בנושא שלמדנו בשיחה בעזרת שאלה אחת."),
+                ("הצג המחשה", "הצג גרף פשוט שממחיש את הרעיון הנוכחי, אם הוא מתאים."),
+            ):
+                if st.button(label, key=f"focused_action_{label}"):
+                    selected_action = prompt
+
+typed_input = st.chat_input("שאל שאלה על החומר או בקש עזרה בפתרון השאלות...")
+user_input = typed_input or selected_action
+if user_input:
     if materials_error:
         st.error("לא ניתן לענות לפני שחומרי הקורס זמינים: " + materials_error)
         st.stop()
 
     client = make_client()
     try:
-        current_files = student_upload_parts(exam_files, client)
+        current_files = student_upload_parts(exam_files, client) if typed_input else []
     except Exception as exc:
         st.error(f"שגיאה בהעלאת קובץ סטודנט: {exc}")
         st.stop()
 
-    new_message = {"role": "user", "content": user_input, "files": current_files}
+    new_message = {
+        "id": uuid.uuid4().hex,
+        "role": "user", "content": user_input, "files": current_files,
+    }
     st.session_state.messages.append(new_message)
+    model_messages = messages_for_learning_mode(st.session_state.messages, learning_mode)
+    queue_for_storage(new_message)
     with st.chat_message("user"):
         st.markdown(user_input)
         if current_files:
@@ -957,7 +1248,7 @@ if user_input := st.chat_input("שאל שאלה על החומר או בקש עז
                 if is_visual_request(user_input, st.session_state.messages):
                     try:
                         answer = make_visual_response(
-                            client, st.session_state.messages, course_cache_name, slide_catalog
+                            client, model_messages, course_cache_name, slide_catalog
                         )
                         bot_reply = answer.explanation or "להלן ההמחשה המבוקשת."
                         try:
@@ -970,27 +1261,33 @@ if user_input := st.chat_input("שאל שאלה על החומר או בקש עז
                                 + "\n\n" + (answer.explanation if answer.mode == "text" else
                                                "אפשר לציין את שם המצגת ומספר השקופית, או לבקש גרף המחשה חדש.")
                             )
-                    except Exception as visual_error:
+                    except Exception:
                         # Never let a visualization failure break ordinary Q&A.
                         # The student receives a normal answer and a short diagnostic.
                         response = generate_response_with_retry(
-                            client, st.session_state.messages, course_cache_name
+                            client, model_messages, course_cache_name
                         )
                         bot_reply = response.text or "לא התקבלה תשובה טקסטואלית מהמודל."
                         st.info("לא ניתן היה להציג גרף בבקשה זו; התשובה המילולית מוצגת כרגיל.")
-                        if lecturer_authenticated:
-                            st.caption(f"שגיאת גרפיקה (למרצה בלבד): {visual_error}")
                 else:
                     response = generate_response_with_retry(
-                        client, st.session_state.messages, course_cache_name
+                        client, model_messages, course_cache_name
                     )
                     bot_reply = response.text or "לא התקבלה תשובה טקסטואלית מהמודל."
 
                 st.markdown(bot_reply)
                 if graphic:
                     render_graphic(graphic, slide_catalog)
-                st.session_state.messages.append({
-                    "role": "assistant", "content": bot_reply, "graphic": graphic
-                })
+                assistant_message = {
+                    "id": uuid.uuid4().hex,
+                    "role": "assistant", "content": bot_reply, "graphic": graphic,
+                }
+                st.session_state.messages.append(assistant_message)
+                queue_for_storage(assistant_message)
+                reply_share_actions(bot_reply, user_input)
+                if st.session_state.pending_messages:
+                    st.warning("ההודעות עדיין לא נשמרו במסד הנתונים. השאר את הדף פתוח.")
             except Exception as exc:
                 st.error(f"אירעה שגיאה בשליחת ההודעה: {type(exc).__name__}: {exc}")
+    if learning_mode != "regular" and st.session_state.messages[-1]["role"] == "assistant":
+        st.rerun()
