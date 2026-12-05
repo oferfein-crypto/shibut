@@ -867,6 +867,7 @@ def visual_answer_from_model(client, messages, cache_name, catalog):
     history = history_with_visual_task(messages, catalog)
     if cache_name:
         config = types.GenerateContentConfig(
+            thinking_config=types.ThinkingConfig(thinking_level="LOW"),
             cached_content=cache_name,
             response_mime_type="application/json",
             response_schema=VisualAnswer,
@@ -877,6 +878,7 @@ def visual_answer_from_model(client, messages, cache_name, catalog):
         if not course_resources:
             raise RuntimeError("לא ניתן לענות ללא חומרי הקורס.")
         config = types.GenerateContentConfig(
+            thinking_config=types.ThinkingConfig(thinking_level="LOW"),
             system_instruction=system_instruction,
             response_mime_type="application/json",
             response_schema=VisualAnswer,
@@ -1105,6 +1107,7 @@ def generate_response(client, messages, cache_name):
     history = make_history_contents(messages)
     if cache_name:
         config = types.GenerateContentConfig(
+            thinking_config=types.ThinkingConfig(thinking_level="LOW"),
             cached_content=cache_name,
             max_output_tokens=8192,
         )
@@ -1115,6 +1118,7 @@ def generate_response(client, messages, cache_name):
     # IMPORTANT: preserve course knowledge even when explicit cache is unavailable.
     contents = [types.Content(role="user", parts=resources_to_parts(course_resources))] + history
     config = types.GenerateContentConfig(
+        thinking_config=types.ThinkingConfig(thinking_level="LOW"),
         system_instruction=system_instruction,
         max_output_tokens=8192,
     )
