@@ -374,7 +374,11 @@ def manage_usage():
         date_key = day.replace(day=day_number).isoformat()
         snapshot = snapshots.get(date_key)
         data = (snapshot.to_dict() or {}) if snapshot else {}
-        counts = {label: data.get(field, 0) for field, label in usage_limits.DENIAL_COLUMNS}
+        counts = {
+            "מכסה אישית מוצתה": data.get("denied_user_quota", 0),
+            "תקציב יומי נוצל": data.get("denied_daily_budget", 0),
+            "יתרה לא הספיקה לבקשה": data.get("denied_request_budget", 0),
+        }
         denials.append({"תאריך": date_key, **counts, "סה״כ חסימות": sum(counts.values())})
     st.dataframe(denials, hide_index=True, width="stretch")
 
