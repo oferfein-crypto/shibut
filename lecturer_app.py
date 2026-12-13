@@ -313,7 +313,8 @@ def manage_usage():
         billing_ref = db.collection("shibut_google_billing_v1").document(day.strftime("%Y-%m"))
         billing = billing_ref.get().to_dict() or {}
         refs = [usage_limits.day_ref(db, day.replace(day=i)) for i in range(1, day.day + 1)]
-        rows = {snapshot.id: usage_limits.usage(snapshot) for snapshot in db.get_all(refs)}
+        snapshots = {snapshot.id: snapshot for snapshot in db.get_all(refs)}
+        rows = {key: usage_limits.usage(snapshot) for key, snapshot in snapshots.items()}
     except Exception:
         st.error("לא ניתן לקרוא את הגדרות השימוש ואת נתוני ההוצאה.")
         return
@@ -362,6 +363,20 @@ def manage_usage():
             else:
                 st.success("המכסות נשמרו ויחולו על בקשות חדשות.")
 
+
+    st.subheader("בקשות שנחסמו לפי יום")
+    st.caption(
+        "מתחילת החודש, לפי שעון ישראל. כל ניסיון שנחסם נספר פעם אחת, "
+        "לפי ההודעה שהוצגה. אפס מציין שלא נרשמו חסימות; הספירה החלה עם העדכון."
+    )
+    denials = []
+    for day_number in range(day.day, 0, -1):
+        date_key = day.replace(day=day_number).isoformat()
+        snapshot = snapshots.get(date_key)
+        data = (snapshot.to_dict() or {}) if snapshot else {}
+        counts = {label: data.get(field, 0) for field, label in usage_limits.DENIAL_COLUMNS}
+        denials.append({"תאריך": date_key, **counts, "סה״כ חסימות": sum(counts.values())})
+    st.dataframe(denials, hide_index=True, width="stretch")
 
     st.subheader("השלמת הוצאות מדוח Google")
     month_start = day.replace(day=1)
