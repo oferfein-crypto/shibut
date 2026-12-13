@@ -7,6 +7,7 @@ import altair as alt
 import streamlit as st
 
 import chat_store
+import usage_limits
 from lecturer_instructions import (
     github_settings,
     load_lecturer_instructions_record,
@@ -302,8 +303,54 @@ def show_conversations():
             st.error("לא ניתן לטעון כרגע את נתוני מאגר השיחות. בדוק את חיבור Firestore.")
     st.markdown("---")
 
-section = st.radio("תצוגה", ["עריכת הנחיות", "לוח שיחות"], horizontal=True)
+def manage_usage():
+    st.subheader("מכסות והוצאות")
+    try:
+        db = get_chat_db(st.secrets["FIREBASE_SERVICE_ACCOUNT_JSON"])
+        ref = usage_limits.settings_ref(db)
+        messages, budget = usage_limits.settings(ref.get())
+        day = usage_limits.today()
+        refs = [usage_limits.day_ref(db, day.replace(day=i)) for i in range(1, day.day + 1)]
+        rows = {snapshot.id: usage_limits.usage(snapshot) for snapshot in db.get_all(refs)}
+    except Exception:
+        st.error("לא ניתן לקרוא את הגדרות השימוש ואת נתוני ההוצאה.")
+        return
+
+    month_spend = sum(spend for spend, _ in rows.values())
+    month_reserved = sum(reserved for _, reserved in rows.values())
+    today_spend = rows.get(day.isoformat(), (0, 0))[0]
+    scale = usage_limits.MICRO_ILS
+    col_month, col_day = st.columns(2)
+    col_month.metric("הוצאה משוערת מתחילת החודש", f"{month_spend / scale:,.2f} ש״ח")
+    col_day.metric("הוצאה משוערת היום", f"{today_spend / scale:,.2f} ש״ח")
+    if month_reserved:
+        st.caption(f"סכום שמור לבקשות בתהליך או ללא נתוני שימוש: {month_reserved / scale:,.2f} ש״ח.")
+    st.caption(
+        f"האומדן כולל שימוש שנמדד מאז הפעלת המכסות. ההמרה מחושבת לפי "
+        f"{usage_limits.ILS_PER_USD:g} ש״ח לדולר. חשבונית Google כוללת את החיוב בפועל."
+    )
+    with st.form("usage_limits"):
+        new_messages = st.number_input("מספר הודעות מרבי למשתמש ביום", min_value=0,
+                                       value=messages, step=1)
+        new_budget = st.number_input("תקרת הוצאה יומית לכל האפליקציה (ש״ח)", min_value=0.0,
+                                     value=budget / scale, step=0.5, format="%.2f")
+        st.caption("המכסות מתחדשות בחצות לפי שעון ישראל. ערך 0 עוצר שליחת הודעות חדשות.")
+        if st.form_submit_button("שמור מכסות", type="primary"):
+            try:
+                ref.set({
+                    "daily_messages": int(new_messages),
+                    "daily_budget_micro_ils": round(new_budget * scale),
+                }, merge=True)
+            except Exception:
+                st.error("שמירת המכסות נכשלה.")
+            else:
+                st.success("המכסות נשמרו ויחולו על בקשות חדשות.")
+
+
+section = st.radio("תצוגה", ["עריכת הנחיות", "לוח שיחות", "מכסות והוצאות"], horizontal=True)
 if section == "עריכת הנחיות":
     edit_instructions()
-else:
+elif section == "לוח שיחות":
     show_conversations()
+else:
+    manage_usage()

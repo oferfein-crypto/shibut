@@ -1,0 +1,114 @@
+"""Firestore quotas and estimated Gemini charges for the two Shibut apps."""
+
+import math
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+from firebase_admin import firestore
+
+DEFAULT_MESSAGES = 10
+DEFAULT_DAILY_ILS = 5.0
+ILS_PER_USD = 4.0  # Fixed budgeting conversion, not the billed exchange rate.
+MICRO_ILS = 1_000_000
+LOCAL_TIME = ZoneInfo("Asia/Jerusalem")
+
+
+class LimitReached(Exception):
+    """A request could not be admitted within the configured limits."""
+
+
+def today():
+    return datetime.now(LOCAL_TIME).date()
+
+
+def settings_ref(db):
+    return db.collection("shibut_usage_settings_v1").document("limits")
+
+
+def settings(snapshot):
+    data = snapshot.to_dict() or {}
+    return (
+        data.get("daily_messages", DEFAULT_MESSAGES),
+        data.get("daily_budget_micro_ils", round(DEFAULT_DAILY_ILS * MICRO_ILS)),
+    )
+
+
+def day_ref(db, day):
+    return db.collection("shibut_usage_days_v1").document(day.isoformat())
+
+
+def usage(snapshot):
+    data = snapshot.to_dict() or {}
+    return data.get("estimated_micro_ils", 0), data.get("reserved_micro_ils", 0)
+
+
+def claim_message(db, owner_key):
+    day = today()
+    daily = day_ref(db, day)
+    user = daily.collection("users").document(owner_key)
+
+    @firestore.transactional
+    def claim(transaction):
+        limit, budget = settings(settings_ref(db).get(transaction=transaction))
+        spent, reserved = usage(daily.get(transaction=transaction))
+        if spent + reserved >= budget:
+            raise LimitReached("תקציב השימוש היומי של האפליקציה נוצל. אפשר לחזור מחר.")
+        count = (user.get(transaction=transaction).to_dict() or {}).get("messages", 0)
+        if count >= limit:
+            raise LimitReached(f"הגעת למכסה של {limit} הודעות להיום. המכסה מתחדשת בחצות.")
+        transaction.set(user, {"messages": count + 1}, merge=True)
+
+    claim(db.transaction())
+    return user
+
+
+def release_message(db, user):
+    # Called only if no generation was attempted for this message.
+    user.update({"messages": firestore.Increment(-1)})
+
+
+def reserve(db, amount, day):
+    ref = day_ref(db, day)
+
+    @firestore.transactional
+    def claim(transaction):
+        _, budget = settings(settings_ref(db).get(transaction=transaction))
+        spent, reserved = usage(ref.get(transaction=transaction))
+        if spent + reserved + amount > budget:
+            raise LimitReached("יתרת התקציב היומי של האפליקציה אינה מספיקה לבקשה זו. אפשר לחזור מחר.")
+        transaction.set(ref, {"reserved_micro_ils": reserved + amount}, merge=True)
+
+    claim(db.transaction())
+    return ref
+
+
+def settle(ref, reserved, actual):
+    ref.set({
+        "reserved_micro_ils": firestore.Increment(-reserved),
+        "estimated_micro_ils": firestore.Increment(actual),
+    }, merge=True)
+
+
+def rates(day):
+    # Standard Gemini 3.8 Flash rates, USD per million tokens or token-hours.
+    if day.year <= 2026:
+        return 0.75, 0.075, 3.75, 0.50
+    return 1.50, 0.15, 7.50, 1.00
+
+
+def generation_cost(day, ordinary, cached, output):
+    input_rate, cache_rate, output_rate, _ = rates(day)
+    return math.ceil(ILS_PER_USD * (
+        ordinary * input_rate + cached * cache_rate + output * output_rate
+    ))
+
+
+def storage_cost(day, tokens, hours):
+    return math.ceil(ILS_PER_USD * tokens * hours * rates(day)[3])
+
+
+def reported_generation_cost(day, metadata):
+    cached = metadata.cached_content_token_count or 0
+    ordinary = max(0, metadata.prompt_token_count - cached)
+    output = (metadata.candidates_token_count or 0) + (metadata.thoughts_token_count or 0)
+    return generation_cost(day, ordinary, cached, output)
