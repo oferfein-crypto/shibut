@@ -18,6 +18,7 @@ import uuid
 from urllib.parse import quote
 
 import chat_store
+import usage_limits
 from lecturer_instructions import load_lecturer_instructions_record
 
 import plotly.graph_objects as go
@@ -26,7 +27,7 @@ from pydantic import BaseModel, Field
 from typing import Literal
 import streamlit as st
 from google import genai
-from google.genai import types
+from google.genai import errors, types
 
 
 MODEL = "gemini-3.8-flash"
@@ -160,61 +161,30 @@ st.markdown(
 )
 
 # ---------------------------------------------------------
-# Optional Google sign-in and persistent history / guest mode
+# Google sign-in and persistent history
 # ---------------------------------------------------------
 
-def is_google_logged_in():
-    # In Streamlit, st.user.is_logged_in doesn't exist without [auth] secrets.
-    try:
-        return bool(st.user.is_logged_in)
-    except (AttributeError, KeyError, RuntimeError):
-        return False
-
-
-def auth_configured():
-    try:
-        return bool(st.secrets.get("auth"))
-    except Exception:
-        return False
-
-
-logged_in = is_google_logged_in()
-if not logged_in and not st.session_state.get("guest_accepted", False):
+if not getattr(st.user, "is_logged_in", False):
     with st.container(key="login_screen"):
         st.markdown("### כניסה לעוזר הלמידה")
-        st.info(
-            "התחברות עם Google מאפשרת לשמור את השיחות ולחזור אליהן גם לאחר "
-            "סגירת הדפדפן או ממכשיר אחר. **ללא התחברות, השיחות לא יהיו זמינות "
-            "לך בכניסה הבאה.**"
-        )
+        st.info("כדי להשתמש בעוזר הלמידה, יש להתחבר עם Google. אפשר לחזור לשיחות ממכשיר אחר.")
         st.caption(
-            "לצורך שיפור ההוראה, תוכן השיחות נשמר במאגר שהמרצה יכול לעיין בו, "
-            "גם בשימוש כאורח (ללא שם משתמש). אין לכתוב פרטים אישיים רגישים "
-            "בשאלות. שמות המשתמשים לא מועברים ולא מוצגים למרצה, כך שתוכן השיחות נשאר אנונימי."
+            "לצורך שיפור ההוראה, תוכן השיחות נשמר במאגר שהמרצה יכול לעיין בו. "
+            "אין לכתוב פרטים אישיים רגישים. שמות המשתמשים לא מועברים ולא מוצגים למרצה."
         )
-        a, b = st.columns(2)
-        with a:
-            if auth_configured():
-                if st.button("התחבר באמצעות Google", use_container_width=True, type="primary"):
-                    st.login()
-            else:
-                st.caption("כניסה באמצעות Google תהיה זמינה לאחר הגדרת OAuth ב-Secrets.")
-        with b:
-            if st.button("המשך כאורח — ללא שחזור שיחות", use_container_width=True):
-                st.session_state.guest_accepted = True
-                st.rerun()
+        if st.secrets.get("auth"):
+            if st.button("התחבר באמצעות Google", type="primary"):
+                st.login()
+        else:
+            st.error("כניסה באמצעות Google אינה זמינה כרגע.")
     st.stop()
 
-if logged_in:
-    st.sidebar.success("מחובר עם Google — השיחות נשמרות וניתן לשחזר אותן")
-    st.sidebar.caption(str(st.user.get("email", "")))
-    if st.sidebar.button("התנתק מחשבון Google"):
-        st.logout()
-else:
-    st.sidebar.warning("מצב אורח: לא תוכל לחזור לשיחות בכניסה הבאה.")
-    st.sidebar.caption("השיחות נשמרות ללא שם במאגר המרצה, אם Firestore הוגדר.")
-    if auth_configured() and st.sidebar.button("התחבר עם Google לשמירת שיחות עתידיות"):
-        st.login()
+logged_in = True
+st.sidebar.success("מחובר עם Google — השיחות נשמרות וניתן לשחזר אותן")
+st.sidebar.caption(str(st.user.get("email", "")))
+if st.sidebar.button("התנתק מחשבון Google"):
+    st.logout()
+
 
 @st.cache_resource(show_spinner=False)
 def get_chat_db():
@@ -223,33 +193,26 @@ def get_chat_db():
         return None
     return chat_store.firestore_client(secret_json)
 
+
 try:
     chat_db = get_chat_db()
 except Exception:
     chat_db = None
 
 if chat_db is None:
-    st.warning(
-        "אחסון השיחות ב-Firestore עדיין לא פעיל. אפשר לתרגל, אבל "
-        "**השיחות אינן נשמרות לצמיתות כרגע**."
-    )
+    st.error("לא ניתן לבדוק את מכסות השימוש כרגע. נסה שוב מאוחר יותר.")
+    st.stop()
 
-if logged_in:
-    sub = str(st.user.get("sub", ""))
-    issuer = str(st.user.get("iss", ""))
-    pepper = st.secrets.get("USER_ID_PEPPER", "")
-    if not sub or not issuer or not pepper:
-        st.error("שמירת שיחות Google מחייבת USER_ID_PEPPER ומזהה משתמש מאומת.")
-        st.stop()
-    owner_key = chat_store.account_key(issuer, sub, pepper)
-    auth_mode = "google"
-else:
-    if "guest_owner" not in st.session_state:
-        st.session_state.guest_owner = chat_store.fresh_guest_owner()
-    owner_key = st.session_state.guest_owner
-    auth_mode = "guest"
+sub = str(st.user.get("sub", ""))
+issuer = str(st.user.get("iss", ""))
+pepper = st.secrets.get("USER_ID_PEPPER", "")
+if not sub or not issuer or not pepper:
+    st.error("שמירת שיחות Google מחייבת USER_ID_PEPPER ומזהה משתמש מאומת.")
+    st.stop()
+owner_key = chat_store.account_key(issuer, sub, pepper)
+auth_mode = "google"
 
-# Isolation between Google accounts and guests sharing the same browser session.
+# Isolation between Google accounts sharing the same browser session.
 if st.session_state.get("identity_key") != owner_key:
     st.session_state.identity_key = owner_key
     st.session_state.messages = []
@@ -657,28 +620,47 @@ def cache_not_near_expiry(cache):
 def get_or_create_course_cache(fingerprint, instruction, _resources):
     client = make_client()
     display_name = f"shibut-mehkar-{fingerprint}"
+    course = types.Content(role="user", parts=resources_to_parts(_resources))
+    prompt = [course, types.Content(role="user", parts=[types.Part.from_text(text=instruction)])]
     try:
         for cache in client.caches.list():
-            cache_model = str(cache.model or "")
             if (
                 cache.display_name == display_name
-                and cache_model.removeprefix("models/") == MODEL
+                and str(cache.model or "").removeprefix("models/") == MODEL
                 and cache_not_near_expiry(cache)
             ):
-                return cache.name, None
+                metadata = cache.usage_metadata
+                count = metadata.total_token_count if metadata else None
+                if not count:
+                    count = client.models.count_tokens(model=MODEL, contents=prompt).total_tokens
+                if count:
+                    return cache.name, count
+        count = client.models.count_tokens(model=MODEL, contents=prompt).total_tokens
+        if not count:
+            return None, 0
+    except errors.APIError:
+        return None, 0
 
+    hours = int(CACHE_TTL.removesuffix("s")) / 3600
+    day = usage_limits.today()
+    reserved = usage_limits.storage_cost(day, count + 2048, hours)
+    ref = usage_limits.reserve(chat_db, reserved, day)
+    try:
         cache = client.caches.create(
             model=MODEL,
             config=types.CreateCachedContentConfig(
-                contents=[types.Content(role="user", parts=resources_to_parts(_resources))],
-                system_instruction=instruction,
-                display_name=display_name,
-                ttl=CACHE_TTL,
+                contents=[course], system_instruction=instruction,
+                display_name=display_name, ttl=CACHE_TTL,
             ),
         )
-        return cache.name, None
-    except Exception as exc:
-        return None, f"{type(exc).__name__}: {exc}"
+    except errors.ClientError as exc:
+        if exc.code not in (400, 401, 403, 404, 429):
+            raise
+        usage_limits.settle(ref, reserved, 0)
+        return None, 0
+    tokens = (cache.usage_metadata.total_token_count if cache.usage_metadata else None) or count
+    usage_limits.settle(ref, reserved, usage_limits.storage_cost(day, tokens, hours))
+    return cache.name, tokens
 
 
 def student_upload_parts(uploaded_files, client):
@@ -873,7 +855,7 @@ def visual_answer_from_model(client, messages, cache_name, catalog):
             response_schema=VisualAnswer,
             max_output_tokens=4096,
         )
-        response = client.models.generate_content(model=MODEL, contents=history, config=config)
+        response = generate_with_budget(client, history, config)
     else:
         if not course_resources:
             raise RuntimeError("לא ניתן לענות ללא חומרי הקורס.")
@@ -885,7 +867,7 @@ def visual_answer_from_model(client, messages, cache_name, catalog):
             max_output_tokens=4096,
         )
         contents = [types.Content(role="user", parts=resources_to_parts(course_resources))] + history
-        response = client.models.generate_content(model=MODEL, contents=contents, config=config)
+        response = generate_with_budget(client, contents, config)
     if isinstance(response.parsed, VisualAnswer):
         return response.parsed
     if response.text:
@@ -1083,24 +1065,41 @@ def graphic_history_note(graphic):
     return "\n[נתוני הגרף שהוצג: " + json.dumps(graphic, ensure_ascii=False)[:4200] + "]"
 
 
-# Cache state and file availability.
+# The slide catalog is local. Gemini resources are prepared only for admitted messages.
 try:
     manifest = get_manifest()
-    course_resources = get_course_resources(manifest)
-    fingerprint = course_fingerprint(manifest, system_instruction)
-    course_cache_name, _ = get_or_create_course_cache(
-        fingerprint, system_instruction, course_resources
-    )
-    materials_error = None
-except Exception as exc:
-    course_cache_name = None
-    materials_error = f"{type(exc).__name__}: {exc}"
-    course_resources = []
-
-try:
-    slide_catalog = get_slide_catalog(manifest) if materials_error is None else {}
+    slide_catalog = get_slide_catalog(manifest)
 except Exception:
+    manifest = None
     slide_catalog = {}
+
+
+def generate_with_budget(client, contents, config):
+    prompt = list(contents)
+    if config.system_instruction:
+        prompt.append(types.Content(role="user", parts=[
+            types.Part.from_text(text=config.system_instruction)
+        ]))
+    tokens = client.models.count_tokens(model=MODEL, contents=prompt).total_tokens
+    if tokens is None:
+        raise usage_limits.LimitReached("לא ניתן לאמוד את עלות הבקשה כרגע. נסה שוב מאוחר יותר.")
+    day = usage_limits.today()
+    cached = course_cache_tokens if config.cached_content else 0
+    reserved = usage_limits.generation_cost(
+        day, tokens + 2048, cached + (2048 if cached else 0), config.max_output_tokens
+    )
+    ref = usage_limits.reserve(chat_db, reserved, day)
+    st.session_state.generation_attempted = True
+    try:
+        response = client.models.generate_content(model=MODEL, contents=contents, config=config)
+    except errors.ClientError as exc:
+        if exc.code in (400, 401, 403, 404, 429):
+            usage_limits.settle(ref, reserved, 0)
+        raise
+    metadata = response.usage_metadata
+    if metadata and metadata.prompt_token_count is not None:
+        usage_limits.settle(ref, reserved, usage_limits.reported_generation_cost(day, metadata))
+    return response
 
 
 def generate_response(client, messages, cache_name):
@@ -1111,7 +1110,7 @@ def generate_response(client, messages, cache_name):
             cached_content=cache_name,
             max_output_tokens=8192,
         )
-        return client.models.generate_content(model=MODEL, contents=history, config=config)
+        return generate_with_budget(client, history, config)
 
     if not course_resources:
         raise RuntimeError("לא ניתן לענות ללא חומרי הקורס.")
@@ -1122,7 +1121,7 @@ def generate_response(client, messages, cache_name):
         system_instruction=system_instruction,
         max_output_tokens=8192,
     )
-    return client.models.generate_content(model=MODEL, contents=contents, config=config)
+    return generate_with_budget(client, contents, config)
 
 
 def generate_response_with_retry(client, messages, cache_name):
@@ -1236,15 +1235,35 @@ if learning_mode != "regular" and st.session_state.messages:
 typed_input = st.chat_input("שאל שאלה על החומר או בקש עזרה בפתרון השאלות...")
 user_input = typed_input or selected_action
 if user_input:
-    if materials_error:
-        st.error("לא ניתן לענות לפני שחומרי הקורס זמינים: " + materials_error)
+    if manifest is None:
+        st.error("חומרי הקורס אינם זמינים כרגע.")
         st.stop()
 
-    client = make_client()
     try:
+        message_ref = usage_limits.claim_message(chat_db, owner_key)
+    except usage_limits.LimitReached as exc:
+        st.warning(str(exc))
+        st.stop()
+    except Exception:
+        st.error("לא ניתן לבדוק את מכסות השימוש כרגע. נסה שוב מאוחר יותר.")
+        st.stop()
+
+    st.session_state.generation_attempted = False
+    try:
+        client = make_client()
+        course_resources = get_course_resources(manifest)
+        fingerprint = course_fingerprint(manifest, system_instruction)
+        course_cache_name, course_cache_tokens = get_or_create_course_cache(
+            fingerprint, system_instruction, course_resources
+        )
         current_files = student_upload_parts(exam_files, client) if typed_input else []
-    except Exception as exc:
-        st.error(f"שגיאה בהעלאת קובץ סטודנט: {exc}")
+    except usage_limits.LimitReached as exc:
+        usage_limits.release_message(chat_db, message_ref)
+        st.warning(str(exc))
+        st.stop()
+    except Exception:
+        usage_limits.release_message(chat_db, message_ref)
+        st.error("לא ניתן להכין את חומרי הקורס או הקבצים המצורפים כרגע.")
         st.stop()
 
     new_message = {
@@ -1279,6 +1298,8 @@ if user_input:
                                 + "\n\n" + (answer.explanation if answer.mode == "text" else
                                                "אפשר לציין את שם המצגת ומספר השקופית, או לבקש גרף המחשה חדש.")
                             )
+                    except usage_limits.LimitReached:
+                        raise
                     except Exception:
                         # Never let a visualization failure break ordinary Q&A.
                         # The student receives a normal answer and a short diagnostic.
@@ -1305,7 +1326,12 @@ if user_input:
                 reply_share_actions(bot_reply, user_input)
                 if st.session_state.pending_messages:
                     st.warning("ההודעות עדיין לא נשמרו במסד הנתונים. השאר את הדף פתוח.")
-            except Exception as exc:
-                st.error(f"אירעה שגיאה בשליחת ההודעה: {type(exc).__name__}: {exc}")
+            except usage_limits.LimitReached as exc:
+                st.warning(str(exc))
+            except Exception:
+                st.error("אירעה שגיאה בקבלת תשובה. אפשר לנסות שוב מאוחר יותר.")
+            finally:
+                if not st.session_state.generation_attempted:
+                    usage_limits.release_message(chat_db, message_ref)
     if learning_mode != "regular" and st.session_state.messages[-1]["role"] == "assistant":
         st.rerun()
