@@ -8,7 +8,11 @@ from firebase_admin import firestore
 
 DEFAULT_MESSAGES = 10
 DEFAULT_DAILY_ILS = 5.0
-ILS_PER_USD = 4.0  # Fixed budgeting conversion, not the billed exchange rate.
+# Earlier ledger entries used 4 micro-ILS per micro-USD. Keep that storage
+# scale so previously recorded and in-flight entries can be read together.
+LEDGER_UNITS_PER_MICRO_USD = 4
+ILS_PER_USD_10000 = 33_260  # Bank of Israel representative rate, 2026-12-11.
+ILS_PER_USD = ILS_PER_USD_10000 / 10_000
 MICRO_ILS = 1_000_000
 LOCAL_TIME = ZoneInfo("Asia/Jerusalem")
 
@@ -33,6 +37,14 @@ def settings(snapshot):
     )
 
 
+def ledger_ils(amount):
+    return amount * ILS_PER_USD / (LEDGER_UNITS_PER_MICRO_USD * MICRO_ILS)
+
+
+def budget_comparison(amount, budget):
+    return amount * ILS_PER_USD_10000 - budget * LEDGER_UNITS_PER_MICRO_USD * 10_000
+
+
 def day_ref(db, day):
     return db.collection("shibut_usage_days_v1").document(day.isoformat())
 
@@ -51,7 +63,7 @@ def claim_message(db, owner_key):
     def claim(transaction):
         limit, budget = settings(settings_ref(db).get(transaction=transaction))
         spent, reserved = usage(daily.get(transaction=transaction))
-        if spent + reserved >= budget:
+        if budget_comparison(spent + reserved, budget) >= 0:
             raise LimitReached("תקציב השימוש היומי של האפליקציה נוצל. אפשר לחזור מחר.")
         count = (user.get(transaction=transaction).to_dict() or {}).get("messages", 0)
         if count >= limit:
@@ -74,7 +86,7 @@ def reserve(db, amount, day):
     def claim(transaction):
         _, budget = settings(settings_ref(db).get(transaction=transaction))
         spent, reserved = usage(ref.get(transaction=transaction))
-        if spent + reserved + amount > budget:
+        if budget_comparison(spent + reserved + amount, budget) > 0:
             raise LimitReached("יתרת התקציב היומי של האפליקציה אינה מספיקה לבקשה זו. אפשר לחזור מחר.")
         transaction.set(ref, {"reserved_micro_ils": reserved + amount}, merge=True)
 
@@ -98,13 +110,13 @@ def rates(day):
 
 def generation_cost(day, ordinary, cached, output):
     input_rate, cache_rate, output_rate, _ = rates(day)
-    return math.ceil(ILS_PER_USD * (
+    return math.ceil(LEDGER_UNITS_PER_MICRO_USD * (
         ordinary * input_rate + cached * cache_rate + output * output_rate
     ))
 
 
 def storage_cost(day, tokens, hours):
-    return math.ceil(ILS_PER_USD * tokens * hours * rates(day)[3])
+    return math.ceil(LEDGER_UNITS_PER_MICRO_USD * tokens * hours * rates(day)[3])
 
 
 def reported_generation_cost(day, metadata):

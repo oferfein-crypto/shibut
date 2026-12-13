@@ -1,6 +1,6 @@
 """Private lecturer console for the Shibut Mehkar teaching assistant."""
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import altair as alt
@@ -310,24 +310,40 @@ def manage_usage():
         ref = usage_limits.settings_ref(db)
         messages, budget = usage_limits.settings(ref.get())
         day = usage_limits.today()
+        billing_ref = db.collection("shibut_google_billing_v1").document(day.strftime("%Y-%m"))
+        billing = billing_ref.get().to_dict() or {}
         refs = [usage_limits.day_ref(db, day.replace(day=i)) for i in range(1, day.day + 1)]
         rows = {snapshot.id: usage_limits.usage(snapshot) for snapshot in db.get_all(refs)}
     except Exception:
         st.error("לא ניתן לקרוא את הגדרות השימוש ואת נתוני ההוצאה.")
         return
 
-    month_spend = sum(spend for spend, _ in rows.values())
-    month_reserved = sum(reserved for _, reserved in rows.values())
-    today_spend = rows.get(day.isoformat(), (0, 0))[0]
     scale = usage_limits.MICRO_ILS
+    cutoff = billing.get("through", "")
+    reported_ils = billing.get("billed_micro_ils", 0) / scale
+    month_spend = sum(spend for date_key, (spend, _) in rows.items() if date_key > cutoff)
+    month_reserved = sum(reserved for date_key, (_, reserved) in rows.items() if date_key > cutoff)
+    today_spend = rows.get(day.isoformat(), (0, 0))[0]
+    month_ils = reported_ils + usage_limits.ledger_ils(month_spend)
     col_month, col_day = st.columns(2)
-    col_month.metric("הוצאה משוערת מתחילת החודש", f"{month_spend / scale:,.2f} ש״ח")
-    col_day.metric("הוצאה משוערת היום", f"{today_spend / scale:,.2f} ש״ח")
+    label = "הוצאה מתחילת החודש" if cutoff else "הוצאה משוערת מאז תחילת המדידה"
+    col_month.metric(label, f"{month_ils:,.2f} ש״ח")
+    col_day.metric("הוצאה משוערת היום", f"{usage_limits.ledger_ils(today_spend):,.2f} ש״ח")
+    if cutoff:
+        st.caption(
+            f"חיוב לפי דוח Google עד {cutoff}: {reported_ils:,.2f} ש״ח. "
+            f"אומדן לימים שאחריו: {usage_limits.ledger_ils(month_spend):,.2f} ש״ח."
+        )
+    else:
+        st.info("כדי לכלול חיובים מוקדמים יותר, הזן את הסכום המצטבר מדוח Google מתחת למכסות.")
     if month_reserved:
-        st.caption(f"סכום שמור לבקשות בתהליך או ללא נתוני שימוש: {month_reserved / scale:,.2f} ש״ח.")
+        st.caption(
+            f"סכום שמור לבקשות בתהליך או ללא נתוני שימוש: "
+            f"{usage_limits.ledger_ils(month_reserved):,.2f} ש״ח."
+        )
     st.caption(
-        f"האומדן כולל שימוש שנמדד מאז הפעלת המכסות. ההמרה מחושבת לפי "
-        f"{usage_limits.ILS_PER_USD:g} ש״ח לדולר. חשבונית Google כוללת את החיוב בפועל."
+        f"האומדן והתקרה מחושבים לפי {usage_limits.ILS_PER_USD:.4f} ש״ח לדולר "
+        "(שער יציג ל־11.12.2026). סכומים מדוח Google מוזנים בשקלים כפי שהם."
     )
     with st.form("usage_limits"):
         new_messages = st.number_input("מספר הודעות מרבי למשתמש ביום", min_value=0,
@@ -345,6 +361,39 @@ def manage_usage():
                 st.error("שמירת המכסות נכשלה.")
             else:
                 st.success("המכסות נשמרו ויחולו על בקשות חדשות.")
+
+
+    st.subheader("השלמת הוצאות מדוח Google")
+    month_start = day.replace(day=1)
+    yesterday = day - timedelta(days=1)
+    if yesterday < month_start:
+        st.caption("אפשר להזין חיובים מצטברים לאחר סיום היום הראשון של החודש.")
+        return
+    with st.form("google_billing_month_to_date"):
+        until = st.date_input(
+            "היום האחרון שנכלל בסכום",
+            value=datetime.fromisoformat(cutoff).date() if cutoff else yesterday,
+            min_value=month_start, max_value=yesterday,
+        )
+        billed = st.number_input(
+            "סך חיובי Gemini מתחילת החודש עד היום שנבחר (ש״ח)",
+            min_value=0.0, value=reported_ils, step=0.5, format="%.2f",
+        )
+        st.caption(
+            "בחר ימים שהסתיימו והזן סכום מצטבר עבור הפרויקט של שיבוט מחקר. "
+            "הסכום יחליף את אומדן האפליקציה עד התאריך שנבחר. "
+            "אם הדוח מוצג בשעון Pacific, ייתכן פער בשעות סביב יום המעבר."
+        )
+        if st.form_submit_button("שמור סכום מדוח Google"):
+            try:
+                billing_ref.set({
+                    "through": until.isoformat(),
+                    "billed_micro_ils": round(billed * scale),
+                })
+            except Exception:
+                st.error("שמירת הסכום מדוח Google נכשלה.")
+            else:
+                st.rerun()
 
 
 section = st.radio("תצוגה", ["עריכת הנחיות", "לוח שיחות", "מכסות והוצאות"], horizontal=True)
