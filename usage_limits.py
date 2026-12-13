@@ -15,6 +15,11 @@ ILS_PER_USD_10000 = 33_260  # Bank of Israel representative rate, 2026-12-11.
 ILS_PER_USD = ILS_PER_USD_10000 / 10_000
 MICRO_ILS = 1_000_000
 LOCAL_TIME = ZoneInfo("Asia/Jerusalem")
+DENIAL_COLUMNS = (
+    ("denied_user_quota", "מכסה אישית מוצתה"),
+    ("denied_daily_budget", "תקציב יומי נוצל"),
+    ("denied_request_budget", "יתרה לא הספיקה לבקשה"),
+)
 
 
 class LimitReached(Exception):
@@ -64,13 +69,18 @@ def claim_message(db, owner_key):
         limit, budget = settings(settings_ref(db).get(transaction=transaction))
         spent, reserved = usage(daily.get(transaction=transaction))
         if budget_comparison(spent + reserved, budget) >= 0:
-            raise LimitReached("תקציב השימוש היומי של האפליקציה נוצל. אפשר לחזור מחר.")
+            transaction.set(daily, {"denied_daily_budget": firestore.Increment(1)}, merge=True)
+            return "תקציב השימוש היומי של האפליקציה נוצל. אפשר לחזור מחר."
         count = (user.get(transaction=transaction).to_dict() or {}).get("messages", 0)
         if count >= limit:
-            raise LimitReached(f"הגעת למכסה של {limit} הודעות להיום. המכסה מתחדשת בחצות.")
+            transaction.set(daily, {"denied_user_quota": firestore.Increment(1)}, merge=True)
+            return f"הגעת למכסה של {limit} הודעות להיום. המכסה מתחדשת בחצות."
         transaction.set(user, {"messages": count + 1}, merge=True)
 
-    claim(db.transaction())
+    # Raise only after the transaction commits the denial count.
+    denial = claim(db.transaction())
+    if denial:
+        raise LimitReached(denial)
     return user
 
 
@@ -87,10 +97,14 @@ def reserve(db, amount, day):
         _, budget = settings(settings_ref(db).get(transaction=transaction))
         spent, reserved = usage(ref.get(transaction=transaction))
         if budget_comparison(spent + reserved + amount, budget) > 0:
-            raise LimitReached("יתרת התקציב היומי של האפליקציה אינה מספיקה לבקשה זו. אפשר לחזור מחר.")
+            transaction.set(ref, {"denied_request_budget": firestore.Increment(1)}, merge=True)
+            return "יתרת התקציב היומי של האפליקציה אינה מספיקה לבקשה זו. אפשר לחזור מחר."
         transaction.set(ref, {"reserved_micro_ils": reserved + amount}, merge=True)
 
-    claim(db.transaction())
+    # Raise only after the transaction commits the denial count.
+    denial = claim(db.transaction())
+    if denial:
+        raise LimitReached(denial)
     return ref
 
 
