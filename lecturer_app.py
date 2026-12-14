@@ -7,7 +7,7 @@ import altair as alt
 import streamlit as st
 
 import chat_store
-import usage_limits
+import usage_policy as usage_limits
 from lecturer_instructions import (
     github_settings,
     load_lecturer_instructions_record,
@@ -308,7 +308,7 @@ def manage_usage():
     try:
         db = get_chat_db(st.secrets["FIREBASE_SERVICE_ACCOUNT_JSON"])
         ref = usage_limits.settings_ref(db)
-        messages, budget = usage_limits.settings(ref.get())
+        messages, budget, step_bonus = usage_limits.settings(ref.get())
         day = usage_limits.today()
         billing_ref = db.collection("shibut_google_billing_v1").document(day.strftime("%Y-%m"))
         billing = billing_ref.get().to_dict() or {}
@@ -349,6 +349,10 @@ def manage_usage():
     with st.form("usage_limits"):
         new_messages = st.number_input("מספר הודעות מרבי למשתמש ביום", min_value=0,
                                        value=messages, step=1)
+        new_step_bonus = st.number_input(
+            "הודעות נוספות במצב צעד אחר צעד", min_value=0, value=step_bonus, step=1,
+        )
+        st.caption("התוספת זמינה במצב צעד אחר צעד לאחר ניצול מכסת הבסיס המשותפת.")
         new_budget = st.number_input("תקרת הוצאה יומית לכל האפליקציה (ש״ח)", min_value=0.0,
                                      value=budget / scale, step=0.5, format="%.2f")
         st.caption("המכסות מתחדשות בחצות לפי שעון ישראל. ערך 0 עוצר שליחת הודעות חדשות.")
@@ -356,6 +360,7 @@ def manage_usage():
             try:
                 ref.set({
                     "daily_messages": int(new_messages),
+                    "step_by_step_bonus": int(new_step_bonus),
                     "daily_budget_micro_ils": round(new_budget * scale),
                 }, merge=True)
             except Exception:

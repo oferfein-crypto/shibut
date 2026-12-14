@@ -7,6 +7,7 @@ from zoneinfo import ZoneInfo
 from firebase_admin import firestore
 
 DEFAULT_MESSAGES = 10
+DEFAULT_STEP_BY_STEP_BONUS = 10
 DEFAULT_DAILY_ILS = 5.0
 # Earlier ledger entries used 4 micro-ILS per micro-USD. Keep that storage
 # scale so previously recorded and in-flight entries can be read together.
@@ -39,6 +40,7 @@ def settings(snapshot):
     return (
         data.get("daily_messages", DEFAULT_MESSAGES),
         data.get("daily_budget_micro_ils", round(DEFAULT_DAILY_ILS * MICRO_ILS)),
+        data.get("step_by_step_bonus", DEFAULT_STEP_BY_STEP_BONUS),
     )
 
 
@@ -59,34 +61,49 @@ def usage(snapshot):
     return data.get("estimated_micro_ils", 0), data.get("reserved_micro_ils", 0)
 
 
-def claim_message(db, owner_key):
+def claim_message(db, owner_key, *, step_by_step=False):
     day = today()
     daily = day_ref(db, day)
     user = daily.collection("users").document(owner_key)
 
     @firestore.transactional
     def claim(transaction):
-        limit, budget = settings(settings_ref(db).get(transaction=transaction))
+        limit, budget, bonus_limit = settings(settings_ref(db).get(transaction=transaction))
         spent, reserved = usage(daily.get(transaction=transaction))
         if budget_comparison(spent + reserved, budget) >= 0:
             transaction.set(daily, {"denied_daily_budget": firestore.Increment(1)}, merge=True)
-            return "תקציב השימוש היומי של האפליקציה נוצל. אפשר לחזור מחר."
-        count = (user.get(transaction=transaction).to_dict() or {}).get("messages", 0)
-        if count >= limit:
+            return "תקציב השימוש היומי של האפליקציה נוצל. אפשר לחזור מחר.", False
+        counters = user.get(transaction=transaction).to_dict() or {}
+        count = counters.get("messages", 0)
+        bonus_used = counters.get("step_by_step_bonus_used", 0)
+        use_bonus = count - bonus_used >= limit
+        if limit == 0 or (use_bonus and (not step_by_step or bonus_used >= bonus_limit)):
             transaction.set(daily, {"denied_user_quota": firestore.Increment(1)}, merge=True)
-            return f"הגעת למכסה של {limit} הודעות להיום. המכסה מתחדשת בחצות."
-        transaction.set(user, {"messages": count + 1}, merge=True)
+            if limit and bonus_limit:
+                if step_by_step:
+                    return "מיצית את מכסת ההודעות להיום, כולל התוספת לצעד אחר צעד. המכסה מתחדשת בחצות.", False
+                return f"הגעת למכסה של {limit} הודעות להיום. תוספת המכסה זמינה רק במצב צעד אחר צעד.", False
+            return f"הגעת למכסה של {limit} הודעות להיום. המכסה מתחדשת בחצות.", False
+        transaction.set(user, {
+            "messages": count + 1,
+            "step_by_step_bonus_used": bonus_used + int(use_bonus),
+        }, merge=True)
+        return None, use_bonus
 
     # Raise only after the transaction commits the denial count.
-    denial = claim(db.transaction())
+    denial, used_bonus = claim(db.transaction())
     if denial:
         raise LimitReached(denial)
-    return user
+    return user, used_bonus
 
 
-def release_message(db, user):
+def release_message(db, claim):
     # Called only if no generation was attempted for this message.
-    user.update({"messages": firestore.Increment(-1)})
+    user, used_bonus = claim
+    user.update({
+        "messages": firestore.Increment(-1),
+        "step_by_step_bonus_used": firestore.Increment(-int(used_bonus)),
+    })
 
 
 def reserve(db, amount, day):
@@ -94,7 +111,7 @@ def reserve(db, amount, day):
 
     @firestore.transactional
     def claim(transaction):
-        _, budget = settings(settings_ref(db).get(transaction=transaction))
+        _, budget, _ = settings(settings_ref(db).get(transaction=transaction))
         spent, reserved = usage(ref.get(transaction=transaction))
         if budget_comparison(spent + reserved + amount, budget) > 0:
             transaction.set(ref, {"denied_request_budget": firestore.Increment(1)}, merge=True)
