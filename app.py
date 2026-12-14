@@ -18,7 +18,7 @@ import uuid
 from urllib.parse import quote
 
 import chat_store
-import usage_limits
+import usage_policy as usage_limits
 from lecturer_instructions import load_lecturer_instructions_record
 
 import plotly.graph_objects as go
@@ -1240,7 +1240,9 @@ if user_input:
         st.stop()
 
     try:
-        message_ref = usage_limits.claim_message(chat_db, owner_key)
+        message_claim = usage_limits.claim_message(
+            chat_db, owner_key, step_by_step=learning_mode == "step_by_step",
+        )
     except usage_limits.LimitReached as exc:
         st.warning(str(exc))
         st.stop()
@@ -1258,11 +1260,11 @@ if user_input:
         )
         current_files = student_upload_parts(exam_files, client) if typed_input else []
     except usage_limits.LimitReached as exc:
-        usage_limits.release_message(chat_db, message_ref)
+        usage_limits.release_message(chat_db, message_claim)
         st.warning(str(exc))
         st.stop()
     except Exception:
-        usage_limits.release_message(chat_db, message_ref)
+        usage_limits.release_message(chat_db, message_claim)
         st.error("לא ניתן להכין את חומרי הקורס או הקבצים המצורפים כרגע.")
         st.stop()
 
@@ -1332,6 +1334,6 @@ if user_input:
                 st.error("אירעה שגיאה בקבלת תשובה. אפשר לנסות שוב מאוחר יותר.")
             finally:
                 if not st.session_state.generation_attempted:
-                    usage_limits.release_message(chat_db, message_ref)
+                    usage_limits.release_message(chat_db, message_claim)
     if learning_mode != "regular" and st.session_state.messages[-1]["role"] == "assistant":
         st.rerun()
