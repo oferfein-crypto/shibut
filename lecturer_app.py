@@ -7,7 +7,7 @@ import altair as alt
 import streamlit as st
 
 import chat_store
-import usage_accounting as usage_limits
+import quota_tracking as usage_limits
 from lecturer_instructions import (
     github_settings,
     load_lecturer_instructions_record,
@@ -158,6 +158,12 @@ def confirm_archive_clear(chat_db, cutoff):
         st.rerun()
 
 
+def conversation_time(stamp):
+    if stamp is None:
+        return "אין נתון"
+    return stamp.astimezone(ZoneInfo("Asia/Jerusalem")).strftime("%d/%m/%Y %H:%M:%S")
+
+
 def show_conversations():
     credential_json = st.secrets.get("FIREBASE_SERVICE_ACCOUNT_JSON", "")
     try:
@@ -269,6 +275,7 @@ def show_conversations():
                     chosen = st.selectbox(
                         "עיון בתמליל שיחה", list(choices),
                         format_func=lambda ident: (
+                            f"{conversation_time(choices[ident].get('created_at'))} · "
                             f"{choices[ident].get('title','שיחה')[:70]} — "
                             f"{'Google' if choices[ident].get('auth_mode') == 'google' else 'אורח'}"
                         ),
@@ -277,8 +284,33 @@ def show_conversations():
                     if chosen:
                         selected = choices[chosen]
                         st.caption("מזהה משתמש אנונימי: " + selected.get("owner_key", ""))
-                        for item in chat_store.read_messages(chat_db, chosen):
+                        messages = list(chat_store.read_messages(chat_db, chosen))
+                        try:
+                            blocked = [
+                                row.to_dict() for row in chat_db.collection(chat_store.COLLECTION)
+                                .document(chosen).collection("quota_denials").order_by("created_at").stream()
+                            ]
+                        except Exception:
+                            blocked = []
+                            st.warning("לא ניתן לטעון כרגע את החסימות של השיחה.")
+                        timeline = [(item, False) for item in messages] + [(item, True) for item in blocked]
+                        timeline.sort(key=lambda entry: entry[0].get("created_at")
+                                      or datetime.min.replace(tzinfo=timezone.utc))
+                        latest = max(
+                            (stamp for stamp in [selected.get("updated_at"),
+                                                  *(row.get("created_at") for row in blocked)]
+                             if stamp is not None), default=None,
+                        )
+                        st.caption(f"נפתחה ב־{conversation_time(selected.get('created_at'))} · "
+                                   f"פעילות אחרונה ב־{conversation_time(latest)} · שעון ישראל")
+                        for item, is_blocked in timeline:
+                            timestamp = conversation_time(item.get("created_at"))
+                            if is_blocked:
+                                reason = dict(usage_limits.DENIAL_COLUMNS).get(item.get("reason"), "בקשה נחסמה")
+                                st.warning(f"{timestamp} · {reason}")
+                                continue
                             with st.chat_message("user" if item.get("role") == "user" else "assistant"):
+                                st.caption(timestamp)
                                 st.markdown(item.get("content", ""))
                                 if item.get("graphic"):
                                     st.caption("התשובה כוללת גרף או שקופית. נתוני התצוגה נשמרו.")
