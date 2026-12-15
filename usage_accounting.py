@@ -61,6 +61,17 @@ def usage(snapshot):
     return data.get("estimated_micro_ils", 0), data.get("reserved_micro_ils", 0)
 
 
+def record_denial(transaction, daily, user, counters, reason):
+    increments = {
+        reason: firestore.Increment(1),
+        "denials_with_user": firestore.Increment(1),
+    }
+    if not counters.get("was_denied"):
+        increments["unique_denied_users"] = firestore.Increment(1)
+        transaction.set(user, {"was_denied": True}, merge=True)
+    transaction.set(daily, increments, merge=True)
+
+
 def claim_message(db, owner_key, *, step_by_step=False):
     day = today()
     daily = day_ref(db, day)
@@ -70,15 +81,15 @@ def claim_message(db, owner_key, *, step_by_step=False):
     def claim(transaction):
         limit, budget, bonus_limit = settings(settings_ref(db).get(transaction=transaction))
         spent, reserved = usage(daily.get(transaction=transaction))
-        if budget_comparison(spent + reserved, budget) >= 0:
-            transaction.set(daily, {"denied_daily_budget": firestore.Increment(1)}, merge=True)
-            return "תקציב השימוש היומי של האפליקציה נוצל. אפשר לחזור מחר.", False
         counters = user.get(transaction=transaction).to_dict() or {}
+        if budget_comparison(spent + reserved, budget) >= 0:
+            record_denial(transaction, daily, user, counters, "denied_daily_budget")
+            return "תקציב השימוש היומי של האפליקציה נוצל. אפשר לחזור מחר.", False
         count = counters.get("messages", 0)
         bonus_used = counters.get("step_by_step_bonus_used", 0)
         use_bonus = count - bonus_used >= limit
         if limit == 0 or (use_bonus and (not step_by_step or bonus_used >= bonus_limit)):
-            transaction.set(daily, {"denied_user_quota": firestore.Increment(1)}, merge=True)
+            record_denial(transaction, daily, user, counters, "denied_user_quota")
             if limit and bonus_limit:
                 if step_by_step:
                     return "מיצית את מכסת ההודעות להיום, כולל התוספת לצעד אחר צעד. המכסה מתחדשת בחצות.", False
@@ -106,7 +117,7 @@ def release_message(db, claim):
     })
 
 
-def reserve(db, amount, day):
+def reserve(db, amount, day, owner_key):
     ref = day_ref(db, day)
 
     @firestore.transactional
@@ -114,7 +125,9 @@ def reserve(db, amount, day):
         _, budget, _ = settings(settings_ref(db).get(transaction=transaction))
         spent, reserved = usage(ref.get(transaction=transaction))
         if budget_comparison(spent + reserved + amount, budget) > 0:
-            transaction.set(ref, {"denied_request_budget": firestore.Increment(1)}, merge=True)
+            user = ref.collection("users").document(owner_key)
+            counters = user.get(transaction=transaction).to_dict() or {}
+            record_denial(transaction, ref, user, counters, "denied_request_budget")
             return "יתרת התקציב היומי של האפליקציה אינה מספיקה לבקשה זו. אפשר לחזור מחר."
         transaction.set(ref, {"reserved_micro_ils": reserved + amount}, merge=True)
 

@@ -7,7 +7,7 @@ import altair as alt
 import streamlit as st
 
 import chat_store
-import usage_policy as usage_limits
+import usage_accounting as usage_limits
 from lecturer_instructions import (
     github_settings,
     load_lecturer_instructions_record,
@@ -384,7 +384,16 @@ def manage_usage():
             "תקציב יומי נוצל": data.get("denied_daily_budget", 0),
             "יתרה לא הספיקה לבקשה": data.get("denied_request_budget", 0),
         }
-        denials.append({"תאריך": date_key, **counts, "סה״כ חסימות": sum(counts.values())})
+        total = sum(counts.values())
+        unique_users = data.get("unique_denied_users", 0)
+        if data.get("denials_with_user", 0) < total:
+            unique_label = f"לפחות {unique_users}" if unique_users else "אין נתון"
+        else:
+            unique_label = str(unique_users)
+        denials.append({
+            "תאריך": date_key, **counts, "סה״כ חסימות": total,
+            "משתמשים ייחודיים שנחסמו": unique_label,
+        })
     st.dataframe(denials, hide_index=True, width="stretch")
 
     st.subheader("השלמת הוצאות מדוח Google")

@@ -18,7 +18,7 @@ import uuid
 from urllib.parse import quote
 
 import chat_store
-import usage_policy as usage_limits
+import usage_accounting as usage_limits
 from lecturer_instructions import load_lecturer_instructions_record
 
 import plotly.graph_objects as go
@@ -644,7 +644,7 @@ def get_or_create_course_cache(fingerprint, instruction, _resources):
     hours = int(CACHE_TTL.removesuffix("s")) / 3600
     day = usage_limits.today()
     reserved = usage_limits.storage_cost(day, count + 2048, hours)
-    ref = usage_limits.reserve(chat_db, reserved, day)
+    ref = usage_limits.reserve(chat_db, reserved, day, owner_key)
     try:
         cache = client.caches.create(
             model=MODEL,
@@ -1088,7 +1088,7 @@ def generate_with_budget(client, contents, config):
     reserved = usage_limits.generation_cost(
         day, tokens + 2048, cached + (2048 if cached else 0), config.max_output_tokens
     )
-    ref = usage_limits.reserve(chat_db, reserved, day)
+    ref = usage_limits.reserve(chat_db, reserved, day, owner_key)
     st.session_state.generation_attempted = True
     try:
         response = client.models.generate_content(model=MODEL, contents=contents, config=config)
