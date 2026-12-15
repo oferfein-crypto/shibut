@@ -19,6 +19,7 @@ from urllib.parse import quote
 
 import chat_store
 import usage_accounting as usage_limits
+import quota_alerts
 from lecturer_instructions import load_lecturer_instructions_record
 
 import plotly.graph_objects as go
@@ -1245,6 +1246,7 @@ if user_input:
         )
     except usage_limits.LimitReached as exc:
         st.warning(str(exc))
+        quota_alerts.check(chat_db)
         st.stop()
     except Exception:
         st.error("לא ניתן לבדוק את מכסות השימוש כרגע. נסה שוב מאוחר יותר.")
@@ -1262,6 +1264,7 @@ if user_input:
     except usage_limits.LimitReached as exc:
         usage_limits.release_message(chat_db, message_claim)
         st.warning(str(exc))
+        quota_alerts.check(chat_db)
         st.stop()
     except Exception:
         usage_limits.release_message(chat_db, message_claim)
@@ -1335,5 +1338,6 @@ if user_input:
             finally:
                 if not st.session_state.generation_attempted:
                     usage_limits.release_message(chat_db, message_claim)
+                quota_alerts.check(chat_db)
     if learning_mode != "regular" and st.session_state.messages[-1]["role"] == "assistant":
         st.rerun()
