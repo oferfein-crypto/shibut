@@ -5,7 +5,7 @@ import logging
 import requests
 import streamlit as st
 
-import usage_accounting as accounting
+import quota_tracking as accounting
 
 DENIAL_FIELDS = (
     "denied_user_quota", "denied_daily_budget", "denied_request_budget",

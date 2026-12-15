@@ -18,7 +18,7 @@ import uuid
 from urllib.parse import quote
 
 import chat_store
-import usage_accounting as usage_limits
+import quota_tracking as usage_limits
 import quota_alerts
 from lecturer_instructions import load_lecturer_instructions_record
 
@@ -618,7 +618,7 @@ def cache_not_near_expiry(cache):
 
 
 @st.cache_data(ttl=120, max_entries=15, show_spinner="בודק Context Cache...")
-def get_or_create_course_cache(fingerprint, instruction, _resources):
+def get_or_create_course_cache(fingerprint, instruction, _resources, _denial_event=None):
     client = make_client()
     display_name = f"shibut-mehkar-{fingerprint}"
     course = types.Content(role="user", parts=resources_to_parts(_resources))
@@ -645,7 +645,7 @@ def get_or_create_course_cache(fingerprint, instruction, _resources):
     hours = int(CACHE_TTL.removesuffix("s")) / 3600
     day = usage_limits.today()
     reserved = usage_limits.storage_cost(day, count + 2048, hours)
-    ref = usage_limits.reserve(chat_db, reserved, day, owner_key)
+    ref = usage_limits.reserve(chat_db, reserved, day, owner_key, denial_event=_denial_event)
     try:
         cache = client.caches.create(
             model=MODEL,
@@ -1089,7 +1089,7 @@ def generate_with_budget(client, contents, config):
     reserved = usage_limits.generation_cost(
         day, tokens + 2048, cached + (2048 if cached else 0), config.max_output_tokens
     )
-    ref = usage_limits.reserve(chat_db, reserved, day, owner_key)
+    ref = usage_limits.reserve(chat_db, reserved, day, owner_key, denial_event=denial_event)
     st.session_state.generation_attempted = True
     try:
         response = client.models.generate_content(model=MODEL, contents=contents, config=config)
@@ -1240,9 +1240,15 @@ if user_input:
         st.error("חומרי הקורס אינם זמינים כרגע.")
         st.stop()
 
+    denial_event = None
+    if st.session_state.thread_saved and st.session_state.active_thread_id:
+        denial_event = (chat_db.collection(chat_store.COLLECTION)
+                        .document(st.session_state.active_thread_id)
+                        .collection("quota_denials").document())
     try:
         message_claim = usage_limits.claim_message(
             chat_db, owner_key, step_by_step=learning_mode == "step_by_step",
+            denial_event=denial_event,
         )
     except usage_limits.LimitReached as exc:
         st.warning(str(exc))
@@ -1258,7 +1264,7 @@ if user_input:
         course_resources = get_course_resources(manifest)
         fingerprint = course_fingerprint(manifest, system_instruction)
         course_cache_name, course_cache_tokens = get_or_create_course_cache(
-            fingerprint, system_instruction, course_resources
+            fingerprint, system_instruction, course_resources, denial_event
         )
         current_files = student_upload_parts(exam_files, client) if typed_input else []
     except usage_limits.LimitReached as exc:
