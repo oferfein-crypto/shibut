@@ -308,7 +308,9 @@ def manage_usage():
     try:
         db = get_chat_db(st.secrets["FIREBASE_SERVICE_ACCOUNT_JSON"])
         ref = usage_limits.settings_ref(db)
-        messages, budget, step_bonus = usage_limits.settings(ref.get())
+        settings_snapshot = ref.get()
+        messages, budget, step_bonus = usage_limits.settings(settings_snapshot)
+        alert_settings = settings_snapshot.to_dict() or {}
         day = usage_limits.today()
         billing_ref = db.collection("shibut_google_billing_v1").document(day.strftime("%Y-%m"))
         billing = billing_ref.get().to_dict() or {}
@@ -368,6 +370,28 @@ def manage_usage():
             else:
                 st.success("המכסות נשמרו ויחולו על בקשות חדשות.")
 
+
+    st.subheader("התראות במייל")
+    with st.form("quota_email_alerts"):
+        alert_percent = st.number_input(
+            "התראה בניצול התקציב היומי (%)", min_value=0, max_value=100,
+            value=alert_settings.get("alert_budget_percent", 0), step=1,
+        )
+        alert_denials = st.number_input(
+            "התראה במספר חסימות ביום", min_value=0,
+            value=alert_settings.get("alert_denial_limit", 0), step=1,
+        )
+        st.caption("0 מכבה את ההתראה. כל סוג התראה נשלח פעם ביום לאחר חיבור שירות הדוא״ל.")
+        if st.form_submit_button("שמור התראות"):
+            try:
+                ref.set({
+                    "alert_budget_percent": int(alert_percent),
+                    "alert_denial_limit": int(alert_denials),
+                }, merge=True)
+            except Exception:
+                st.error("שמירת ספי ההתראה נכשלה.")
+            else:
+                st.success("ספי ההתראה נשמרו.")
 
     st.subheader("בקשות שנחסמו לפי יום")
     st.caption(
