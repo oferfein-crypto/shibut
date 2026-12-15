@@ -180,7 +180,7 @@ def show_conversations():
                 st.session_state.admin_archive_cutoff = cutoff
                 for key in ("admin_export_data", "admin_content_results",
                             "admin_content_search_term", "admin_content_filter",
-                            "admin_date_start", "admin_date_end", "admin_thread_select"):
+                            "admin_date_start", "admin_date_end", "admin_thread_select_by_creation"):
                     st.session_state.pop(key, None)
             if st.session_state.pop("admin_archive_cleared", False):
                 st.success("מאגר השיחות הכללי רוקן. שיחות חדשות יופיעו כאן.")
@@ -271,15 +271,20 @@ def show_conversations():
 
                 st.caption(f"נמצאו {len(display_rows)} שיחות לאחר הסינון")
                 if display_rows:
-                    choices = {r["id"]: r for r in display_rows}
+                    newest_first = sorted(
+                        display_rows,
+                        key=lambda row: row.get("created_at") or datetime.min.replace(tzinfo=timezone.utc),
+                        reverse=True,
+                    )
+                    choices = {row["id"]: row for row in newest_first}
                     chosen = st.selectbox(
-                        "עיון בתמליל שיחה", list(choices),
+                        "עיון בתמליל שיחה", list(choices), index=0,
                         format_func=lambda ident: (
                             f"{conversation_time(choices[ident].get('created_at'))} · "
                             f"{choices[ident].get('title','שיחה')[:70]} — "
                             f"{'Google' if choices[ident].get('auth_mode') == 'google' else 'אורח'}"
                         ),
-                        key="admin_thread_select",
+                        key="admin_thread_select_by_creation",
                     )
                     if chosen:
                         selected = choices[chosen]
