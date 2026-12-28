@@ -315,7 +315,10 @@ def show_conversations():
                                 st.warning(f"{timestamp} · {reason}")
                                 continue
                             with st.chat_message("user" if item.get("role") == "user" else "assistant"):
-                                st.caption(timestamp)
+                                model_label = usage_limits.MODEL_LABELS.get(item.get("model"))
+                                st.caption(
+                                    f"{timestamp} · {model_label}" if model_label else timestamp
+                                )
                                 st.markdown(item.get("content", ""))
                                 if item.get("graphic"):
                                     st.caption("התשובה כוללת גרף או שקופית. נתוני התצוגה נשמרו.")
@@ -339,6 +342,38 @@ def show_conversations():
         except Exception:
             st.error("לא ניתן לטעון כרגע את נתוני מאגר השיחות. בדוק את חיבור Firestore.")
     st.markdown("---")
+
+def manage_model():
+    st.subheader("בחירת מודל")
+    try:
+        db = get_chat_db(st.secrets["FIREBASE_SERVICE_ACCOUNT_JSON"])
+        current = usage_limits.selected_model(usage_limits.settings_ref(db).get())
+    except Exception:
+        st.error("לא ניתן לקרוא את הגדרת המודל מ-Firestore.")
+        return
+    if st.session_state.pop("model_choice_saved", False):
+        st.success("בחירת המודל נשמרה ותחול על השאלות הבאות.")
+    st.success(f"המודל הפעיל: {usage_limits.MODEL_LABELS[current]}")
+    st.caption("הבחירה חלה על כלל משתמשי שיבוט מחקר, גם בשיחות שכבר פתוחות. "
+               "רק בקשה חדשה תשתמש במודל שנבחר; תשובות קודמות אינן משתנות.")
+    options = list(usage_limits.MODEL_LABELS)
+    with st.form("choose_model"):
+        choice = st.radio(
+            "מודל למענה על שאלות", options, index=options.index(current),
+            format_func=lambda model: usage_limits.MODEL_LABELS[model],
+        )
+        st.caption("שני המודלים פועלים ברמת חשיבה Low. "
+                   "עד 31.12 מחיר הקלט והפלט של 3.8 Flash נמוך יותר. "
+                   "ב-Helium המטמון אוטומטי וההנחה אינה מובטחת.")
+        if st.form_submit_button("שמור בחירת מודל", type="primary"):
+            try:
+                usage_limits.save_model(db, choice)
+            except Exception:
+                st.error("שמירת בחירת המודל נכשלה.")
+            else:
+                st.session_state.model_choice_saved = True
+                st.rerun()
+
 
 def manage_usage():
     st.subheader("מכסות והוצאות")
@@ -383,7 +418,9 @@ def manage_usage():
         )
     st.caption(
         f"האומדן והתקרה מחושבים לפי {usage_limits.ILS_PER_USD:.4f} ש״ח לדולר "
-        "(שער יציג ל־11.12.2026). סכומים מדוח Google מוזנים בשקלים כפי שהם."
+        "(שער יציג ל־11.12.2026). סכומים מדוח Google מוזנים בשקלים כפי שהם. "
+        "ההוצאה מחושבת לפי המודל ששימש בכל בקשה. החל מ־12.1.2027 "
+        "אומדן Helium מניח באופן שמרני תעריף כתיבה למטמון לכל הקלט שלא נקרא מהמטמון."
     )
     with st.form("usage_limits"):
         new_messages = st.number_input("מספר הודעות מרבי למשתמש ביום", min_value=0,
@@ -490,10 +527,13 @@ def manage_usage():
                 st.rerun()
 
 
-section = st.radio("תצוגה", ["עריכת הנחיות", "לוח שיחות", "מכסות והוצאות"], horizontal=True)
+section = st.radio("תצוגה", ["עריכת הנחיות", "לוח שיחות", "מכסות והוצאות", "בחירת מודל"], horizontal=True)
 if section == "עריכת הנחיות":
     edit_instructions()
 elif section == "לוח שיחות":
     show_conversations()
+elif section == "בחירת מודל":
+    manage_model()
 else:
     manage_usage()
+
