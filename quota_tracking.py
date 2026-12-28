@@ -1,11 +1,19 @@
 """Firestore quotas and estimated Gemini charges for the two Shibut apps."""
 
 import math
-from datetime import datetime
+from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
 from firebase_admin import firestore
 
+FLASH_MODEL = "gemini-3.8-flash"
+HELIUM_MODEL = "gemini-helium"
+MODEL_LABELS = {
+    FLASH_MODEL: "Gemini 3.8 Flash — Low",
+    HELIUM_MODEL: "Gemini Helium — Low",
+}
+DEFAULT_MODEL = FLASH_MODEL
+HELIUM_CACHE_WRITE_START = date(2027, 1, 12)
 DEFAULT_MESSAGES = 10
 DEFAULT_STEP_BY_STEP_BONUS = 10
 DEFAULT_DAILY_ILS = 5.0
@@ -33,6 +41,18 @@ def today():
 
 def settings_ref(db):
     return db.collection("shibut_usage_settings_v1").document("limits")
+
+
+def selected_model(snapshot):
+    """Read the shared lecturer choice; old/missing documents keep Flash."""
+    model = (snapshot.to_dict() or {}).get("active_model")
+    return model if isinstance(model, str) and model in MODEL_LABELS else DEFAULT_MODEL
+
+
+def save_model(db, model):
+    if not isinstance(model, str) or model not in MODEL_LABELS:
+        raise ValueError("Unsupported Gemini model")
+    settings_ref(db).set({"active_model": model}, merge=True)
 
 
 def settings(snapshot):
@@ -147,15 +167,24 @@ def settle(ref, reserved, actual):
     }, merge=True)
 
 
-def rates(day):
-    # Standard Gemini 3.8 Flash rates, USD per million tokens or token-hours.
+def rates(day, model=DEFAULT_MODEL):
+    # Standard rates, USD per million tokens or token-hours.
+    if model == HELIUM_MODEL:
+        return 1.50, 0.075, 7.50, 0.0  # no explicit cache storage
+    if model != FLASH_MODEL:
+        raise ValueError("Unsupported Gemini model")
     if day.year <= 2026:
         return 0.75, 0.075, 3.75, 0.50
     return 1.50, 0.15, 7.50, 1.00
 
 
-def generation_cost(day, ordinary, cached, output):
-    input_rate, cache_rate, output_rate, _ = rates(day)
+def generation_cost(day, ordinary, cached, output, model=DEFAULT_MODEL):
+    input_rate, cache_rate, output_rate, _ = rates(day, model)
+    # From Jan 12 Helium can charge 1.25x for new cache writes. GenerateContent
+    # may not distinguish written from other uncached input in usage metadata.
+    # Conservatively price all uncached input at the write rate from that date.
+    if model == HELIUM_MODEL and day >= HELIUM_CACHE_WRITE_START:
+        input_rate *= 1.25
     return math.ceil(LEDGER_UNITS_PER_MICRO_USD * (
         ordinary * input_rate + cached * cache_rate + output * output_rate
     ))
@@ -165,8 +194,12 @@ def storage_cost(day, tokens, hours):
     return math.ceil(LEDGER_UNITS_PER_MICRO_USD * tokens * hours * rates(day)[3])
 
 
-def reported_generation_cost(day, metadata):
+def reported_generation_cost(day, metadata, model=DEFAULT_MODEL):
     cached = metadata.cached_content_token_count or 0
+    if model == HELIUM_MODEL and not 0 <= cached <= metadata.prompt_token_count:
+        # Do not claim a discount from inconsistent usage data.
+        cached = 0
     ordinary = max(0, metadata.prompt_token_count - cached)
     output = (metadata.candidates_token_count or 0) + (metadata.thoughts_token_count or 0)
-    return generation_cost(day, ordinary, cached, output)
+    return generation_cost(day, ordinary, cached, output, model)
+

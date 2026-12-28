@@ -31,7 +31,7 @@ from google import genai
 from google.genai import errors, types
 
 
-MODEL = "gemini-3.8-flash"
+FLASH_MODEL = usage_limits.FLASH_MODEL
 CACHE_TTL = "7200s"  # Two hours on Google's servers
 APP_DIR = Path(__file__).resolve().parent
 COURSE_DIR = APP_DIR / "course_files"
@@ -602,7 +602,7 @@ def resources_to_parts(resources):
 def course_fingerprint(manifest, instruction):
     h = hashlib.sha256(repr(manifest).encode("utf-8"))
     h.update(instruction.encode("utf-8"))
-    h.update(MODEL.encode("utf-8"))
+    h.update(FLASH_MODEL.encode("utf-8"))
     return h.hexdigest()[:24]
 
 
@@ -627,16 +627,16 @@ def get_or_create_course_cache(fingerprint, instruction, _resources, _denial_eve
         for cache in client.caches.list():
             if (
                 cache.display_name == display_name
-                and str(cache.model or "").removeprefix("models/") == MODEL
+                and str(cache.model or "").removeprefix("models/") == FLASH_MODEL
                 and cache_not_near_expiry(cache)
             ):
                 metadata = cache.usage_metadata
                 count = metadata.total_token_count if metadata else None
                 if not count:
-                    count = client.models.count_tokens(model=MODEL, contents=prompt).total_tokens
+                    count = client.models.count_tokens(model=FLASH_MODEL, contents=prompt).total_tokens
                 if count:
                     return cache.name, count
-        count = client.models.count_tokens(model=MODEL, contents=prompt).total_tokens
+        count = client.models.count_tokens(model=FLASH_MODEL, contents=prompt).total_tokens
         if not count:
             return None, 0
     except errors.APIError:
@@ -648,7 +648,7 @@ def get_or_create_course_cache(fingerprint, instruction, _resources, _denial_eve
     ref = usage_limits.reserve(chat_db, reserved, day, owner_key, denial_event=_denial_event)
     try:
         cache = client.caches.create(
-            model=MODEL,
+            model=FLASH_MODEL,
             config=types.CreateCachedContentConfig(
                 contents=[course], system_instruction=instruction,
                 display_name=display_name, ttl=CACHE_TTL,
@@ -846,7 +846,7 @@ def history_with_visual_task(messages, catalog):
     return make_history_contents(items)
 
 
-def visual_answer_from_model(client, messages, cache_name, catalog):
+def visual_answer_from_model(client, messages, cache_name, catalog, model):
     history = history_with_visual_task(messages, catalog)
     if cache_name:
         config = types.GenerateContentConfig(
@@ -856,7 +856,7 @@ def visual_answer_from_model(client, messages, cache_name, catalog):
             response_schema=VisualAnswer,
             max_output_tokens=4096,
         )
-        response = generate_with_budget(client, history, config)
+        response = generate_with_budget(client, history, config, model)
     else:
         if not course_resources:
             raise RuntimeError("לא ניתן לענות ללא חומרי הקורס.")
@@ -868,7 +868,7 @@ def visual_answer_from_model(client, messages, cache_name, catalog):
             max_output_tokens=4096,
         )
         contents = [types.Content(role="user", parts=resources_to_parts(course_resources))] + history
-        response = generate_with_budget(client, contents, config)
+        response = generate_with_budget(client, contents, config, model)
     if isinstance(response.parsed, VisualAnswer):
         return response.parsed
     if response.text:
@@ -881,13 +881,13 @@ def is_missing_cache_error(exc):
     return "404" in message or "not found" in message and "cached" in message
 
 
-def make_visual_response(client, messages, cache_name, catalog):
+def make_visual_response(client, messages, cache_name, catalog, model):
     try:
-        return visual_answer_from_model(client, messages, cache_name, catalog)
+        return visual_answer_from_model(client, messages, cache_name, catalog, model)
     except Exception as first_error:
         if cache_name and is_missing_cache_error(first_error):
             get_or_create_course_cache.clear()
-            return visual_answer_from_model(client, messages, None, catalog)
+            return visual_answer_from_model(client, messages, None, catalog, model)
         raise
 
 
@@ -1075,35 +1075,39 @@ except Exception:
     slide_catalog = {}
 
 
-def generate_with_budget(client, contents, config):
+def generate_with_budget(client, contents, config, model):
     prompt = list(contents)
     if config.system_instruction:
         prompt.append(types.Content(role="user", parts=[
             types.Part.from_text(text=config.system_instruction)
         ]))
-    tokens = client.models.count_tokens(model=MODEL, contents=prompt).total_tokens
+    tokens = client.models.count_tokens(model=model, contents=prompt).total_tokens
     if tokens is None:
         raise usage_limits.LimitReached("לא ניתן לאמוד את עלות הבקשה כרגע. נסה שוב מאוחר יותר.")
     day = usage_limits.today()
     cached = course_cache_tokens if config.cached_content else 0
+    # Helium has implicit caching only. Never assume a cache hit in admission.
+    # Extra margin for its multimodal token estimation and thinking tokens.
+    input_reserve = math.ceil(tokens * 1.10) + 4096 if model == usage_limits.HELIUM_MODEL else tokens + 2048
+    output_reserve = config.max_output_tokens * (2 if model == usage_limits.HELIUM_MODEL else 1)
     reserved = usage_limits.generation_cost(
-        day, tokens + 2048, cached + (2048 if cached else 0), config.max_output_tokens
+        day, input_reserve, cached + (2048 if cached else 0), output_reserve, model
     )
     ref = usage_limits.reserve(chat_db, reserved, day, owner_key, denial_event=denial_event)
     st.session_state.generation_attempted = True
     try:
-        response = client.models.generate_content(model=MODEL, contents=contents, config=config)
+        response = client.models.generate_content(model=model, contents=contents, config=config)
     except errors.ClientError as exc:
         if exc.code in (400, 401, 403, 404, 429):
             usage_limits.settle(ref, reserved, 0)
         raise
     metadata = response.usage_metadata
     if metadata and metadata.prompt_token_count is not None:
-        usage_limits.settle(ref, reserved, usage_limits.reported_generation_cost(day, metadata))
+        usage_limits.settle(ref, reserved, usage_limits.reported_generation_cost(day, metadata, model))
     return response
 
 
-def generate_response(client, messages, cache_name):
+def generate_response(client, messages, cache_name, model):
     history = make_history_contents(messages)
     if cache_name:
         config = types.GenerateContentConfig(
@@ -1111,7 +1115,7 @@ def generate_response(client, messages, cache_name):
             cached_content=cache_name,
             max_output_tokens=8192,
         )
-        return generate_with_budget(client, history, config)
+        return generate_with_budget(client, history, config, model)
 
     if not course_resources:
         raise RuntimeError("לא ניתן לענות ללא חומרי הקורס.")
@@ -1122,17 +1126,17 @@ def generate_response(client, messages, cache_name):
         system_instruction=system_instruction,
         max_output_tokens=8192,
     )
-    return generate_with_budget(client, contents, config)
+    return generate_with_budget(client, contents, config, model)
 
 
-def generate_response_with_retry(client, messages, cache_name):
+def generate_response_with_retry(client, messages, cache_name, model):
     try:
-        return generate_response(client, messages, cache_name)
+        return generate_response(client, messages, cache_name, model)
     except Exception as first_error:
         if cache_name and is_missing_cache_error(first_error):
             get_or_create_course_cache.clear()
             st.info("הקאש הישן אינו זמין כרגע; קורא את חומרי הקורס ישירות.")
-            return generate_response(client, messages, None)
+            return generate_response(client, messages, None, model)
         raise
 
 
@@ -1246,6 +1250,9 @@ if user_input:
                         .document(st.session_state.active_thread_id)
                         .collection("quota_denials").document())
     try:
+        # Resolve once per new message (including buttons and retries). Do not
+        # cache this setting in the session: lecturer changes affect open chats.
+        active_model = usage_limits.selected_model(usage_limits.settings_ref(chat_db).get())
         message_claim = usage_limits.claim_message(
             chat_db, owner_key, step_by_step=learning_mode == "step_by_step",
             denial_event=denial_event,
@@ -1262,10 +1269,16 @@ if user_input:
     try:
         client = make_client()
         course_resources = get_course_resources(manifest)
-        fingerprint = course_fingerprint(manifest, system_instruction)
-        course_cache_name, course_cache_tokens = get_or_create_course_cache(
-            fingerprint, system_instruction, course_resources, denial_event
-        )
+        if active_model == FLASH_MODEL:
+            fingerprint = course_fingerprint(manifest, system_instruction)
+            course_cache_name, course_cache_tokens = get_or_create_course_cache(
+                fingerprint, system_instruction, course_resources, denial_event
+            )
+        else:
+            # Helium cannot accept cachedContent or create explicit caches.
+            # All course material is still sent first; PDF page images are
+            # Helium's default and file URIs are reused for implicit caching.
+            course_cache_name, course_cache_tokens = None, 0
         current_files = student_upload_parts(exam_files, client) if typed_input else []
     except usage_limits.LimitReached as exc:
         usage_limits.release_message(chat_db, message_claim)
@@ -1296,7 +1309,7 @@ if user_input:
                 if is_visual_request(user_input, st.session_state.messages):
                     try:
                         answer = make_visual_response(
-                            client, model_messages, course_cache_name, slide_catalog
+                            client, model_messages, course_cache_name, slide_catalog, active_model
                         )
                         bot_reply = answer.explanation or "להלן ההמחשה המבוקשת."
                         try:
@@ -1315,13 +1328,13 @@ if user_input:
                         # Never let a visualization failure break ordinary Q&A.
                         # The student receives a normal answer and a short diagnostic.
                         response = generate_response_with_retry(
-                            client, model_messages, course_cache_name
+                            client, model_messages, course_cache_name, active_model
                         )
                         bot_reply = response.text or "לא התקבלה תשובה טקסטואלית מהמודל."
                         st.info("לא ניתן היה להציג גרף בבקשה זו; התשובה המילולית מוצגת כרגיל.")
                 else:
                     response = generate_response_with_retry(
-                        client, model_messages, course_cache_name
+                        client, model_messages, course_cache_name, active_model
                     )
                     bot_reply = response.text or "לא התקבלה תשובה טקסטואלית מהמודל."
 
@@ -1331,6 +1344,7 @@ if user_input:
                 assistant_message = {
                     "id": uuid.uuid4().hex,
                     "role": "assistant", "content": bot_reply, "graphic": graphic,
+                    "model": active_model,
                 }
                 st.session_state.messages.append(assistant_message)
                 queue_for_storage(assistant_message)
@@ -1347,3 +1361,4 @@ if user_input:
                 quota_alerts.check(chat_db)
     if learning_mode != "regular" and st.session_state.messages[-1]["role"] == "assistant":
         st.rerun()
+

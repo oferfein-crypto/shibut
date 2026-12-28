@@ -105,6 +105,10 @@ def append_message(
         "files": safe_files,
         "created_at": firestore.SERVER_TIMESTAMP,
     }
+    if message["role"] == "assistant" and message.get("model") in (
+        "gemini-3.8-flash", "gemini-helium"
+    ):
+        msg_data["model"] = message["model"]
     title = (first_title or text).replace("\n", " ").strip()[:90] or "שיחה חדשה"
     update = {
         "updated_at": firestore.SERVER_TIMESTAMP,
@@ -228,3 +232,4 @@ def transcript_csv(db, threads) -> bytes:
                 _safe_csv_text(json.dumps(msg.get("graphic"), ensure_ascii=False)),
             ])
     return ("\ufeff" + buffer.getvalue()).encode("utf-8")
+
