@@ -6,8 +6,8 @@ from zoneinfo import ZoneInfo
 import altair as alt
 import streamlit as st
 
-import chat_store
-import quota_tracking as usage_limits
+import chat_store_v2 as chat_store
+import quota_tracking_v2 as usage_limits
 from lecturer_instructions import (
     github_settings,
     load_lecturer_instructions_record,
