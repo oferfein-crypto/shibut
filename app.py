@@ -17,8 +17,8 @@ import time
 import uuid
 from urllib.parse import quote
 
-import chat_store
-import quota_tracking as usage_limits
+import chat_store_v2 as chat_store
+import quota_tracking_v2 as usage_limits
 import quota_alerts
 from lecturer_instructions import load_lecturer_instructions_record
 
