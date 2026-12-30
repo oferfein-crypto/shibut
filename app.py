@@ -8,6 +8,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import hashlib
 import json
+import logging
+import traceback
 import math
 import re
 import os
@@ -420,6 +422,25 @@ with st.container(key="learning_mode_status"):
 if not st.secrets.get("GEMINI_API_KEY"):
     st.error("GEMINI_API_KEY אינו מוגדר ב-Secrets.")
     st.stop()
+
+
+def preparation_diagnostic(exc, stage, model):
+    """Identify the failure without logging exception messages or student data."""
+    raw_code = getattr(exc, "code", None)
+    if isinstance(raw_code, int) and 100 <= raw_code <= 599:
+        code = str(raw_code)
+    else:
+        code = "-"
+    # Only project function names and source line numbers; never local values,
+    # exception text, requests, student file names, or API keys.
+    frames = traceback.extract_tb(exc.__traceback__)
+    local = [frame for frame in frames if Path(frame.filename).name == "app.py"]
+    location = f"{local[-1].name}:{local[-1].lineno}" if local else "-"
+    diagnostic = f"{stage} | {type(exc).__name__} | {code} | {location}"
+    logging.getLogger("shibut.preparation").error(
+        "Preparation failed: model=%s diagnostic=%s", model, diagnostic
+    )
+    return diagnostic
 
 
 def make_client():
@@ -1266,10 +1287,13 @@ if user_input:
         st.stop()
 
     st.session_state.generation_attempted = False
+    preparation_stage = "client"
     try:
         client = make_client()
+        preparation_stage = "course_files"
         course_resources = get_course_resources(manifest)
         if active_model == FLASH_MODEL:
+            preparation_stage = "flash_cache"
             fingerprint = course_fingerprint(manifest, system_instruction)
             course_cache_name, course_cache_tokens = get_or_create_course_cache(
                 fingerprint, system_instruction, course_resources, denial_event
@@ -1279,15 +1303,27 @@ if user_input:
             # All course material is still sent first; PDF page images are
             # Helium's default and file URIs are reused for implicit caching.
             course_cache_name, course_cache_tokens = None, 0
+        preparation_stage = "attachments"
         current_files = student_upload_parts(exam_files, client) if typed_input else []
     except usage_limits.LimitReached as exc:
         usage_limits.release_message(chat_db, message_claim)
         st.warning(str(exc))
         quota_alerts.check(chat_db)
         st.stop()
-    except Exception:
-        usage_limits.release_message(chat_db, message_claim)
-        st.error("לא ניתן להכין את חומרי הקורס או הקבצים המצורפים כרגע.")
+    except Exception as exc:
+        diagnostic = preparation_diagnostic(exc, preparation_stage, active_model)
+        try:
+            usage_limits.release_message(chat_db, message_claim)
+        except Exception as release_error:
+            preparation_diagnostic(release_error, "release_message", active_model)
+        stage_label = {
+            "client": "חיבור ל-Gemini",
+            "course_files": "הכנת חומרי הקורס",
+            "flash_cache": "הכנת מטמון חומרי הקורס",
+            "attachments": "הכנת הקבצים המצורפים",
+        }[preparation_stage]
+        st.error(f"לא ניתן להשלים את השלב: {stage_label}. נסה שוב מאוחר יותר.")
+        st.caption(f"קוד אבחון למסירה למרצה: {diagnostic}")
         st.stop()
 
     new_message = {
@@ -1361,4 +1397,5 @@ if user_input:
                 quota_alerts.check(chat_db)
     if learning_mode != "regular" and st.session_state.messages[-1]["role"] == "assistant":
         st.rerun()
+
 
