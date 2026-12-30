@@ -7,6 +7,8 @@ Put source materials in ./course_files.
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import hashlib
+import base64
+import binascii
 import json
 import logging
 import traceback
@@ -579,31 +581,126 @@ def upload_with_ascii_filename(client, *, suffix, mime_type, safe_display_name,
             pass
 
 
-@st.cache_data(ttl=23 * 3600, max_entries=5, show_spinner="מכין קבצים ל-Gemini...")
+COURSE_RESOURCE_CACHE_SECONDS = 15 * 60
+# Conservative raw-byte ceiling; base64 + headers still fit older 20 MB
+# request limits for the current course corpus (~11.85 MB of PDFs).
+COURSE_INLINE_MAX_BYTES = 14 * 1024 * 1024
+
+
+def file_sha256_bytes(value):
+    """Normalize Google's SHA-256 metadata (raw bytes, base64 or hex)."""
+    if isinstance(value, bytes):
+        if len(value) == 32:
+            return value
+        try:
+            value = value.decode("ascii")
+        except UnicodeDecodeError:
+            return None
+    if not isinstance(value, str):
+        return None
+    try:
+        if len(value) == 64:
+            decoded = bytes.fromhex(value)
+        else:
+            decoded = base64.b64decode(value, validate=True)
+    except (ValueError, binascii.Error):
+        return None
+    return decoded if len(decoded) == 32 else None
+
+
+def reusable_course_file(file, now):
+    """Never reuse student uploads or files near expiry."""
+    if not str(getattr(file, "display_name", "") or "").startswith("course_"):
+        return False
+    if not getattr(file, "uri", None) or not getattr(file, "mime_type", None):
+        return False
+    state = getattr(file, "state", None)
+    if getattr(state, "name", str(state)).split(".")[-1] != "ACTIVE":
+        return False
+    expiry = getattr(file, "expiration_time", None)
+    try:
+        if isinstance(expiry, str):
+            expiry = datetime.fromisoformat(expiry.replace("Z", "+00:00"))
+        if expiry is not None:
+            if expiry.tzinfo is None:
+                expiry = expiry.replace(tzinfo=timezone.utc)
+            if expiry <= now + timedelta(seconds=COURSE_RESOURCE_CACHE_SECONDS + 300):
+                return False
+    except (AttributeError, TypeError, ValueError):
+        return False
+    return True
+
+
+@st.cache_data(ttl=COURSE_RESOURCE_CACHE_SECONDS, max_entries=5,
+               show_spinner="מכין קבצים ל-Gemini...")
 def get_course_resources(manifest):
-    """Upload only once per process/cache lifetime; return serializable resource metadata."""
+    """Reuse verified course uploads. If Files API throttles, send PDFs inline."""
     client = make_client()
     resources = []
+    remote_by_hash = {}
+    uploads_allowed = True
+    now = datetime.now(timezone.utc)
+    try:
+        for index, file in enumerate(client.files.list()):
+            if index >= 1000:
+                break
+            if not reusable_course_file(file, now):
+                continue
+            digest = file_sha256_bytes(getattr(file, "sha256_hash", None))
+            if digest is not None:
+                remote_by_hash.setdefault((digest, file.mime_type), file)
+    except errors.APIError as exc:
+        # Avoid a burst of uploads if the Files API is already rate-limited.
+        if getattr(exc, "code", None) not in (429, 500, 502, 503, 504):
+            raise
+        uploads_allowed = False
+
+    inline_bytes = 0
     for name, _size, _mtime in manifest:
         path = COURSE_DIR / name
         if path.suffix.lower() == ".pptx":
             resources.append({"name": name, "text": pptx_to_text(path)})
             continue
         mime = MIME_TYPES[path.suffix.lower()]
-        ascii_name = f"course_{hashlib.sha256(name.encode('utf-8')).hexdigest()[:16]}{path.suffix.lower()}"
-        uploaded = upload_with_ascii_filename(
-            client,
-            source_path=path,
-            suffix=path.suffix.lower(),
-            mime_type=mime,
-            safe_display_name=ascii_name,
-        )
-        uploaded = wait_until_ready(client, uploaded)
-        resources.append({
-            "name": name,
-            "uri": uploaded.uri,
-            "mime_type": uploaded.mime_type or mime,
-        })
+        payload = path.read_bytes()
+        digest = hashlib.sha256(payload).digest()
+        file = remote_by_hash.get((digest, mime))
+        if file is None and uploads_allowed:
+            ascii_name = f"course_v2_{digest.hex()}{path.suffix.lower()}"
+            try:
+                file = upload_with_ascii_filename(
+                    client,
+                    file_bytes=payload,
+                    suffix=path.suffix.lower(),
+                    mime_type=mime,
+                    safe_display_name=ascii_name,
+                )
+                file = wait_until_ready(client, file)
+                if not getattr(file, "uri", None):
+                    raise RuntimeError("Gemini did not return an uploaded file URI")
+                remote_by_hash[(digest, mime)] = file
+            except errors.APIError as exc:
+                if getattr(exc, "code", None) not in (429, 500, 502, 503, 504):
+                    raise
+                # One throttle triggers fallback for the remaining missing
+                # course files. Never hammer the upload endpoint.
+                logging.getLogger("shibut.preparation").warning(
+                    "Files API unavailable (HTTP %s); using inline course files",
+                    exc.code,
+                )
+                uploads_allowed = False
+                file = None
+        if file is not None:
+            resources.append({
+                "name": name,
+                "uri": file.uri,
+                "mime_type": file.mime_type or mime,
+            })
+        else:
+            inline_bytes += len(payload)
+            if inline_bytes > COURSE_INLINE_MAX_BYTES:
+                raise RuntimeError("Course inline fallback size limit exceeded")
+            resources.append({"name": name, "inline_bytes": payload, "mime_type": mime})
     return resources
 
 
@@ -613,6 +710,10 @@ def resources_to_parts(resources):
         parts.append(types.Part.from_text(text=f"חומר קורס — קובץ: {resource['name']}"))
         if "text" in resource:
             parts.append(types.Part.from_text(text=resource["text"]))
+        elif "inline_bytes" in resource:
+            parts.append(types.Part.from_bytes(
+                data=resource["inline_bytes"], mime_type=resource["mime_type"]
+            ))
         else:
             parts.append(types.Part.from_uri(
                 file_uri=resource["uri"], mime_type=resource["mime_type"]
@@ -1389,13 +1490,16 @@ if user_input:
                     st.warning("ההודעות עדיין לא נשמרו במסד הנתונים. השאר את הדף פתוח.")
             except usage_limits.LimitReached as exc:
                 st.warning(str(exc))
-            except Exception:
+            except Exception as exc:
+                diagnostic = preparation_diagnostic(exc, "generation", active_model)
                 st.error("אירעה שגיאה בקבלת תשובה. אפשר לנסות שוב מאוחר יותר.")
+                st.caption(f"קוד אבחון למסירה למרצה: {diagnostic}")
             finally:
                 if not st.session_state.generation_attempted:
                     usage_limits.release_message(chat_db, message_claim)
                 quota_alerts.check(chat_db)
     if learning_mode != "regular" and st.session_state.messages[-1]["role"] == "assistant":
         st.rerun()
+
 
 
