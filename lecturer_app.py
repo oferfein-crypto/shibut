@@ -470,7 +470,9 @@ def manage_usage():
     st.subheader("בקשות שנחסמו לפי יום")
     st.caption(
         "מתחילת החודש, לפי שעון ישראל. כל ניסיון שנחסם נספר פעם אחת, "
-        "לפי ההודעה שהוצגה. אפס מציין שלא נרשמו חסימות; הספירה החלה עם העדכון."
+        "לפי ההודעה שהוצגה. אפס מציין שלא נרשמו חסימות; הספירה החלה עם העדכון. "
+        "ההוצאות הן אומדן לפי רישומי האפליקציה (ללא סכומים ששוריינו לבקשות שטרם הסתיימו); "
+        "אפס מציין שלא נרשמה הוצאה. הסכום המצטבר מדוח Google אינו מחולק לימים."
     )
     denials = []
     for day_number in range(day.day, 0, -1):
@@ -489,10 +491,22 @@ def manage_usage():
         else:
             unique_label = str(unique_users)
         denials.append({
-            "תאריך": date_key, **counts, "סה״כ חסימות": total,
+            "תאריך": date_key,
+            "הוצאה יומית (ש״ח)": round(usage_limits.ledger_ils(rows.get(date_key, (0, 0))[0]), 2),
+            **counts, "סה״כ חסימות": total,
             "משתמשים ייחודיים שנחסמו": unique_label,
         })
-    st.dataframe(denials, hide_index=True, width="stretch")
+    st.dataframe(
+        denials, hide_index=True, width="stretch",
+        column_order=[
+            "משתמשים ייחודיים שנחסמו", "סה״כ חסימות",
+            "יתרה לא הספיקה לבקשה", "תקציב יומי נוצל", "מכסה אישית מוצתה",
+            "הוצאה יומית (ש״ח)", "תאריך",
+        ],
+        column_config={
+            "הוצאה יומית (ש״ח)": st.column_config.NumberColumn(format="%.2f"),
+        },
+    )
 
     st.subheader("השלמת הוצאות מדוח Google")
     month_start = day.replace(day=1)
